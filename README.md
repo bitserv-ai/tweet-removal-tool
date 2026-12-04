@@ -30,8 +30,9 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 - 🔒 **Privacy first:** Operates entirely within your browser. Login tokens, tweets, and cookies never leave your computer.  
 - 🔑 **No credentials required:** Uses your existing logged-in X session. You never enter your password into the extension.  
 - 🔍 **Selective deletion:** Review tweets in a visual grid and choose exactly what to delete instead of removing everything blindly.  
+- 💬 **Replies & likes:** Switch between Tweets, Replies, and Likes — delete your replies or remove likes the same way.  
 - ⚡ **No API keys:** Works immediately by mirroring official web requests. No developer account or API access is required.
-- 🎯 **User-controlled:** Review each tweet individually before deletion, unlike blind bulk deletion tools.
+- 🎯 **User-controlled:** Review each item individually before deletion, unlike blind bulk deletion tools.
 
 ---
 
@@ -68,8 +69,10 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 
 1. Log in to your account at [https://x.com](https://x.com).  
 2. Click the extension icon to launch the sidebar.  
-3. Click **Initialise Search** to fetch your recent activity.  
-4. Review your tweets, select the items you wish to delete, and confirm.  
+3. Choose a content type: **Tweets**, **Replies**, or **Likes**.  
+4. Click **Initialise Search** to fetch your recent activity.  
+5. Review the list, select the items you wish to delete/unlike, and confirm.  
+6. Use **Load More** to paginate further through the selected timeline.  
 
 ---
 
@@ -110,11 +113,20 @@ Yes! This is open-source software. Review the complete source code in this repos
 ## ❓ Frequently Asked Questions
 
 <details>
-<summary><strong>Why can I only see 40 tweets at a time?</strong></summary>
+<summary><strong>Why can I only see 40 items at a time?</strong></summary>
 
 <br>
 
-The tool fetches tweets using the same GraphQL API that X.com uses, which returns paginated results. Click "Load More" to fetch additional batches. Note that the X API has limitations on how far back you can retrieve tweets in a single session.
+The tool fetches tweets, replies, or likes using the same GraphQL API that X.com uses, which returns paginated results. Click "Load More" to fetch additional batches via the timeline cursor. Note that the X API has limitations on how far back you can retrieve items in a single session.
+
+</details>
+
+<details>
+<summary><strong>Can I delete replies and remove likes?</strong></summary>
+
+<br>
+
+Yes. Use the **Content Type** switcher to choose Tweets, Replies, or Likes. Replies are deleted with the same `DeleteTweet` mutation used for posts. Likes are removed with `UnfavoriteTweet` (unlike). X may keep cached likes visible on the Likes page for a short time after removal.
 
 </details>
 
@@ -150,7 +162,7 @@ The tool uses multiple fallback methods to detect your handle. If it shows "Unkn
 
 <br>
 
-Yes, the tool works with any account type as long as you are logged in. It only accesses tweets that belong to your authenticated session.
+Yes, the tool works with any account type as long as you are logged in. Tweets and replies are limited to content you authored; likes are limited to items from your own likes timeline.
 
 </details>
 
@@ -190,22 +202,30 @@ flowchart TD
     UI --> Ready[System Ready]
     
     Ready --> Fetch[User: Initialise Search]
-    Fetch --> API1[GET UserTweets GraphQL]
+    Fetch --> Mode{Content Mode}
+    Mode -->|Tweets| API1[GET UserTweets]
+    Mode -->|Replies| API2[GET UserTweetsAndReplies]
+    Mode -->|Likes| API3[GET Likes]
     API1 --> Parse[Recursive JSON Walker]
-    Parse --> Filter{Tweet Owned<br/>by User?}
+    API2 --> Parse
+    API3 --> Parse
+    Parse --> Filter{Mode Filter<br/>Tweets / Replies / Likes}
     Filter -->|No| Skip[Skip Entry]
     Filter -->|Yes| Store[(Add to Vault Map)]
-    Store --> Render[Render Tweet Cards]
+    Store --> Render[Render Item Cards]
     
     Render --> Select[User: Select Items]
     Select --> Queue[(Update Queue Set)]
     Queue --> Delete[User: Delete Selected]
     
-    Delete --> Confirm{Confirm<br/>Deletion?}
+    Delete --> Confirm{Confirm<br/>Action?}
     Confirm -->|No| Render
     Confirm -->|Yes| Loop[Sequential Processing]
-    Loop --> API2[POST DeleteTweet Mutation]
-    API2 --> Wait[600ms Rate Limit Delay]
+    Loop --> Action{Mode}
+    Action -->|Tweets/Replies| API4[POST DeleteTweet]
+    Action -->|Likes| API5[POST UnfavoriteTweet]
+    API4 --> Wait[600ms Rate Limit Delay]
+    API5 --> Wait
     Wait --> Update[Update UI & State]
     Update --> Next{More Items?}
     Next -->|Yes| Loop

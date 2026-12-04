@@ -1,8 +1,8 @@
 /**
- * TweetRemovalTool — v1.0
+ * TweetRemovalTool — v1.1
  *
  * A user-assisted, browser-based utility for reviewing and managing
- * posts from the currently authenticated Twitter/X account.
+ * posts, replies, and likes from the currently authenticated Twitter/X account.
  *
  * ARCHITECTURE OVERVIEW
  * - Operates entirely within the active browser session (no external services).
@@ -34,6 +34,38 @@
     // Prevent multiple instances of the sidebar from being added
     if (document.getElementById('trt-sidebar')) return;
 
+    const MODES = {
+        tweets: {
+            key: 'tweets',
+            label: 'Tweets',
+            fetchOp: 'UserTweets',
+            actionOp: 'DeleteTweet',
+            actionVerb: 'Delete',
+            actionPast: 'Deleted',
+            confirmNoun: 'posts'
+        },
+        replies: {
+            key: 'replies',
+            label: 'Replies',
+            fetchOp: 'UserTweetsAndReplies',
+            actionOp: 'DeleteTweet',
+            actionVerb: 'Delete',
+            actionPast: 'Deleted',
+            confirmNoun: 'replies'
+        },
+        likes: {
+            key: 'likes',
+            label: 'Likes',
+            fetchOp: 'Likes',
+            actionOp: 'UnfavoriteTweet',
+            actionVerb: 'Unlike',
+            actionPast: 'Unliked',
+            confirmNoun: 'likes'
+        }
+    };
+
+    const REQUIRED_OPS = ['UserTweets', 'UserTweetsAndReplies', 'Likes', 'DeleteTweet', 'UnfavoriteTweet'];
+
     // UI Definition: Contains the CSS and HTML structure for the sidebar
     const HTML_TEMPLATE = `
     <style>
@@ -55,6 +87,10 @@
         .trt-input-group { margin: 16px 0; }
         .trt-label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 8px; color: #71767b; }
         .trt-input { width: 100%; padding: 12px; background: #16181c; border: 1px solid #2f3336; border-radius: 8px; color: #fff; font-size: 14px; box-sizing: border-box; }
+        .trt-mode-row { display: flex; gap: 6px; }
+        .trt-mode-btn { flex: 1; padding: 10px 8px; border-radius: 8px; border: 1px solid #536471; background: transparent; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; transition: 0.2s; }
+        .trt-mode-btn:hover { border-color: #1d9bf0; color: #1d9bf0; }
+        .trt-mode-btn.active { background: #1d9bf0; border-color: #1d9bf0; color: #fff; }
         .trt-btn { width: 100%; padding: 12px; border: none; border-radius: 99px; font-weight: 700; font-size: 13px; cursor: pointer; transition: 0.2s; display: flex; align-items: center; justify-content: center; gap: 6px; }
         .trt-btn-blue { background: #1d9bf0; color: #fff; }
         .trt-btn-red { background: #f4212e; color: #fff; }
@@ -64,10 +100,15 @@
         .trt-card:hover { border-color: #444; background: #1c1f23; }
         .trt-card-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
         .trt-id-badge { font-size: 9px; color: #fff; font-family: ui-monospace, monospace; background: #000; padding: 4px 8px; border-radius: 4px; border: 1px solid #333; letter-spacing: 0.5px; }
+        .trt-type-badge { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; padding: 3px 6px; border-radius: 4px; margin-left: 6px; }
+        .trt-type-reply { background: rgba(29,155,240,0.15); color: #1d9bf0; border: 1px solid rgba(29,155,240,0.35); }
+        .trt-type-like { background: rgba(249,24,128,0.15); color: #f91880; border: 1px solid rgba(249,24,128,0.35); }
+        .trt-type-tweet { background: rgba(113,118,123,0.2); color: #cfd9de; border: 1px solid #38444d; }
         .trt-checkbox { width: 18px; height: 18px; cursor: pointer; accent-color: #1d9bf0; }
         .trt-card-date-container { margin-bottom: 8px; }
         .trt-card-date { font-size: 11px; color: #1d9bf0; font-weight: 700; }
         .trt-card-time { font-size: 10px; color: #71767b; font-weight: 400; display: block; margin-top: 1px; }
+        .trt-card-author { font-size: 11px; color: #71767b; margin-bottom: 6px; }
         .trt-card-body { line-height: 1.4; font-size: 12px; color: #e7e9ea; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; margin-bottom: 10px; }
         .trt-view-btn { font-size: 10px; background: #2f3336; color: #fff; border: none; border-radius: 4px; padding: 4px 8px; cursor: pointer; text-decoration: none; display: inline-block; text-align: center; font-weight: 600; transition: 0.2s; align-self: flex-start; }
         .trt-footer { padding: 20px; border-top: 1px solid #2f3336; background: #000; }
@@ -94,15 +135,31 @@
                     <span class="trt-label">Account UID</span>
                     <input type="text" id="trt-uid" class="trt-input" placeholder="Scanning..." readonly>
                 </div>
+                <div class="trt-input-group">
+                    <span class="trt-label">Content Type</span>
+                    <div class="trt-mode-row" id="trt-mode-row">
+                        <button type="button" class="trt-mode-btn active" data-mode="tweets">Tweets</button>
+                        <button type="button" class="trt-mode-btn" data-mode="replies">Replies</button>
+                        <button type="button" class="trt-mode-btn" data-mode="likes">Likes</button>
+                    </div>
+                </div>
                 <button class="trt-btn trt-btn-blue" id="trt-init-btn">Initialise Search</button>
             </div>
-            <!-- List View: Displaying Retrieved Tweets -->
+            <!-- List View: Displaying Retrieved Items -->
             <div id="trt-list-ui" style="display:none;">
                 <div class="trt-sticky-controls">
+                    <div class="trt-input-group" style="margin-top:0;">
+                        <span class="trt-label">Content Type</span>
+                        <div class="trt-mode-row" id="trt-mode-row-list">
+                            <button type="button" class="trt-mode-btn active" data-mode="tweets">Tweets</button>
+                            <button type="button" class="trt-mode-btn" data-mode="replies">Replies</button>
+                            <button type="button" class="trt-mode-btn" data-mode="likes">Likes</button>
+                        </div>
+                    </div>
                     <div class="trt-stats-grid">
                         <div class="trt-stat-card"><span class="trt-stat-val" id="trt-current-count">0</span><span class="trt-stat-lbl">Found</span></div>
                         <div class="trt-stat-card"><span class="trt-stat-val" id="trt-count">0</span><span class="trt-stat-lbl">Selected</span></div>
-                        <div class="trt-stat-card"><span class="trt-stat-val" id="trt-deleted-count">0</span><span class="trt-stat-lbl">Deleted</span></div>
+                        <div class="trt-stat-card"><span class="trt-stat-val" id="trt-deleted-count">0</span><span class="trt-stat-lbl" id="trt-deleted-lbl">Deleted</span></div>
                     </div>
                     <div style="display:flex; gap:6px; margin-top:8px; justify-content:center;">
                         <button class="trt-btn trt-btn-outline" id="trt-select-all-btn">Select All</button>
@@ -137,6 +194,10 @@
             };
         }
 
+        hasRequiredOps() {
+            return REQUIRED_OPS.every(op => this.registry.has(op)) && !!this.bearer;
+        }
+
         /**
          * Orchestrates the resolution process by reading inline and external scripts
          * already loaded by the official web client.
@@ -149,12 +210,15 @@
             // Scan inline scripts first (faster)
             inline.forEach(text => this.scanText(text));
 
-            // Prioritise the 'main' bundle where endpoints are usually defined
-            const sortedExternal = external.sort((a, b) => a.includes('main.') ? -1 : 0);
+            // Prioritise the 'main' / api bundles where endpoints are usually defined
+            const sortedExternal = external.sort((a, b) => {
+                const score = (u) => (u.includes('main.') || u.includes('api.') || u.includes('bundle')) ? -1 : 0;
+                return score(a) - score(b);
+            });
 
             for (const url of sortedExternal) {
                 // Exit early if we found our key endpoints and token
-                if (this.registry.has('DeleteTweet') && this.registry.has('UserTweets') && this.bearer) break;
+                if (this.hasRequiredOps()) break;
                 try {
                     const response = await fetch(url);
                     const text = await response.text();
@@ -211,11 +275,18 @@
 
             // Application state
             this.state = { 
-                vault: new Map(),     // Retrieved tweets (ID -> Data)
-                queue: new Set(),     // IDs selected for deletion
-                deleted: new Set(),   // IDs successfully deleted
-                isFetching: false     // Guard against concurrent fetch calls
+                mode: 'tweets',
+                vault: new Map(),     // Retrieved items (ID -> Data)
+                queue: new Set(),     // IDs selected for action
+                deleted: new Set(),   // IDs successfully actioned
+                cursor: null,         // Timeline pagination cursor
+                isFetching: false,    // Guard against concurrent fetch calls
+                isActing: false       // Guard against concurrent delete/unlike
             };
+        }
+
+        getModeConfig() {
+            return MODES[this.state.mode] || MODES.tweets;
         }
 
         /**
@@ -257,22 +328,27 @@
             this.auth.bearer = disc.bearer;
             this.auth.endpoints = disc.endpoints;
 
-            if (this.auth.bearer && this.auth.endpoints['UserTweets'] && this.auth.endpoints['DeleteTweet']) {
+            const missing = REQUIRED_OPS.filter(op => !this.auth.endpoints[op]);
+            if (this.auth.bearer && missing.length === 0) {
                 this.log("Security Verified");
                 this.get('trt-uid').value = this.auth.uid || "Not Detected";
                 this.get('trt-handle').value = this.auth.handle !== "Unknown" ? `@${this.auth.handle}` : "Unknown (Using UID)";
+                this.syncModeUI();
             } else {
-                this.log("<span class='trt-error-text'>Registry Error: Incomplete Discovery</span>");
+                const detail = missing.length ? ` Missing: ${missing.join(', ')}` : '';
+                this.log(`<span class='trt-error-text'>Registry Error: Incomplete Discovery.${detail}</span>`);
             }
         }
 
         /**
          * Clears all local data and UI items.
          */
-        flushState() {
+        flushState({ keepMode = true } = {}) {
             this.state.vault.clear();
             this.state.queue.clear();
             this.state.deleted.clear();
+            this.state.cursor = null;
+            if (!keepMode) this.state.mode = 'tweets';
             const itemsList = this.get('trt-list-items');
             if (itemsList) itemsList.innerHTML = '';
         }
@@ -287,15 +363,47 @@
             document.body.appendChild(panel);
 
             // Button bindings
-            this.get('trt-init-btn').onclick = () => this.fetchTweets();
-            this.get('trt-load-more').onclick = () => { this.flushState(); this.fetchTweets(); };
-            this.get('trt-delete-btn').onclick = () => this.executeDeletion();
-            this.get('trt-close-btn').onclick = () => { this.flushState(); panel.remove(); };
+            this.get('trt-init-btn').onclick = () => {
+                this.flushState();
+                this.fetchItems({ reset: true });
+            };
+            this.get('trt-load-more').onclick = () => this.fetchItems({ reset: false });
+            this.get('trt-delete-btn').onclick = () => this.executeAction();
+            this.get('trt-close-btn').onclick = () => { this.flushState({ keepMode: false }); panel.remove(); };
             this.get('trt-select-all-btn').onclick = () => this.toggleSelectAll();
             this.get('trt-top-btn').onclick = () => {
                 const container = document.querySelector('.trt-content');
                 if (container) container.scrollTo({ top: 0, behavior: 'smooth' });
             };
+
+            panel.querySelectorAll('.trt-mode-btn').forEach(btn => {
+                btn.onclick = () => this.setMode(btn.dataset.mode);
+            });
+        }
+
+        setMode(mode) {
+            if (!MODES[mode] || mode === this.state.mode) {
+                this.syncModeUI();
+                return;
+            }
+            this.state.mode = mode;
+            this.syncModeUI();
+
+            // If already past setup, re-scan for the newly selected content type
+            if (this.get('trt-list-ui')?.style.display !== 'none') {
+                this.flushState();
+                this.fetchItems({ reset: true });
+            }
+        }
+
+        syncModeUI() {
+            const mode = this.getModeConfig();
+            document.querySelectorAll('.trt-mode-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.mode === mode.key);
+            });
+            const deletedLbl = this.get('trt-deleted-lbl');
+            if (deletedLbl) deletedLbl.innerText = mode.actionPast;
+            this.updateCounters();
         }
 
         /**
@@ -306,24 +414,50 @@
             if (el) el.innerHTML = msg.includes("ing") ? `<span class="trt-pulse">●</span> ${msg}` : msg;
         }
 
-        /**
-         * Fetches user tweets using the resolved GraphQL endpoint.
-         */
-        async fetchTweets() {
-            if (this.state.isFetching || !this.auth.bearer || !this.auth.uid) return;
-            this.state.isFetching = true;
-            this.log(`Scanning API for @${this.auth.handle}...`);
-
-            // Variables for the GraphQL query
-            const variables = { 
-                userId: this.auth.uid, 
-                count: 40, 
-                includePromotedContent: true, 
-                withQuickPromoteEligibilityTweetFields: true, 
-                withVoice: true 
+        buildVariables(includeCursor = true) {
+            const variables = {
+                userId: this.auth.uid,
+                count: 40,
+                includePromotedContent: false,
+                withVoice: true
             };
-            
-            const target = this.auth.endpoints['UserTweets'];
+
+            if (this.state.mode === 'tweets') {
+                variables.includePromotedContent = true;
+                variables.withQuickPromoteEligibilityTweetFields = true;
+            } else if (this.state.mode === 'replies') {
+                variables.withCommunity = true;
+            }
+
+            if (includeCursor && this.state.cursor) {
+                variables.cursor = this.state.cursor;
+            }
+
+            return variables;
+        }
+
+        /**
+         * Fetches tweets, replies, or likes using the resolved GraphQL endpoint.
+         */
+        async fetchItems({ reset = false } = {}) {
+            if (this.state.isFetching || !this.auth.bearer || !this.auth.uid) return;
+
+            const mode = this.getModeConfig();
+            const target = this.auth.endpoints[mode.fetchOp];
+            if (!target) {
+                return this.log(`<span class='trt-error-text'>${mode.fetchOp} Endpoint Missing</span>`);
+            }
+
+            if (reset) {
+                this.state.cursor = null;
+            } else if (!this.state.cursor) {
+                return this.log("No more pages available");
+            }
+
+            this.state.isFetching = true;
+            this.log(`Scanning ${mode.label} for @${this.auth.handle}...`);
+
+            const variables = this.buildVariables(true);
             const url = `https://x.com${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(this.apiConfig.features))}&fieldToggles=${encodeURIComponent(JSON.stringify(this.apiConfig.fieldToggles))}`;
 
             try {
@@ -331,13 +465,20 @@
                     headers: { 
                         "authorization": this.auth.bearer, 
                         "x-csrf-token": this.auth.csrf, 
-                        "x-twitter-active-user": "yes" 
-                    }
+                        "x-twitter-active-user": "yes",
+                        "x-twitter-auth-type": "OAuth2Session",
+                        "content-type": "application/json"
+                    },
+                    credentials: "include"
                 });
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const data = await r.json();
+                const before = this.state.vault.size;
                 this.parseResponse(data);
-                this.log("Scan Complete");
+                const added = this.state.vault.size - before;
+                this.log(added > 0 ? `Scan Complete (+${added})` : "Scan Complete (no new items)");
             } catch (e) { 
+                console.error("TRT Fetch Error:", e);
                 this.log("<span class='trt-error-text'>Fetch Failed</span>"); 
             } finally { 
                 this.state.isFetching = false; 
@@ -345,28 +486,76 @@
         }
 
         /**
+         * Unwraps X GraphQL tweet result wrappers (visibility / tombstone shells).
+         */
+        unwrapTweetResult(result) {
+            if (!result || typeof result !== 'object') return null;
+            if (result.tweet) return this.unwrapTweetResult(result.tweet);
+            if (result.legacy || result.rest_id || result.id_str) return result;
+            return null;
+        }
+
+        extractAuthorHandle(result, tweetData) {
+            return result?.core?.user_results?.result?.legacy?.screen_name
+                || result?.core?.user_results?.result?.core?.screen_name
+                || tweetData?.user?.screen_name
+                || null;
+        }
+
+        /**
          * Deeply walks the nested GraphQL response object to find tweet results.
          * GraphQL responses for timelines are deeply nested and vary in structure.
          */
         parseResponse(obj) {
+            const mode = this.getModeConfig();
+            let nextCursor = null;
+
             const walker = (o) => {
                 if (!o || typeof o !== 'object') return;
 
+                // Capture pagination cursor from timeline entries
+                if (typeof o.entryId === 'string' && o.entryId.startsWith('cursor-bottom') && o.content?.value) {
+                    nextCursor = o.content.value;
+                } else if (o.cursorType === 'Bottom' && typeof o.value === 'string') {
+                    nextCursor = o.value;
+                }
+
                 // Identification logic for a tweet entry
                 if (o.entryId && o.content?.itemContent?.tweet_results?.result) {
-                    const result = o.content.itemContent.tweet_results.result;
-                    // Handle 'legacy' nested structure or direct result
+                    const raw = o.content.itemContent.tweet_results.result;
+                    const result = this.unwrapTweetResult(raw);
+                    if (!result) return;
+
                     const tweetData = result.legacy || result;
                     const userId = tweetData.user_id_str || result.core?.user_results?.result?.rest_id;
-                    const tweetId = result.rest_id || result.id_str;
+                    const tweetId = result.rest_id || tweetData.id_str;
+                    const fullText = tweetData.full_text || tweetData.text || '';
+                    const isReply = !!(tweetData.in_reply_to_status_id_str || tweetData.in_reply_to_user_id_str);
+                    const author = this.extractAuthorHandle(result, tweetData);
 
-                    // Verify ownership: only add if the tweet belongs to the authenticated user
-                    if (tweetId && tweetData.full_text && userId === this.auth.uid) {
+                    if (!tweetId || !fullText) return;
+
+                    let accept = false;
+                    if (mode.key === 'tweets') {
+                        // Profile posts tab: owned items that are not replies
+                        accept = userId === this.auth.uid && !isReply;
+                    } else if (mode.key === 'replies') {
+                        // Replies tab mixes thread context; keep only own replies
+                        accept = userId === this.auth.uid && isReply;
+                    } else if (mode.key === 'likes') {
+                        // Liked tweets belong to other accounts
+                        accept = true;
+                    }
+
+                    if (accept) {
                         this.state.vault.set(tweetId, {
                             id: tweetId,
-                            text: tweetData.full_text,
+                            text: fullText,
                             date: tweetData.created_at,
-                            timestamp: tweetData.created_at ? new Date(tweetData.created_at).getTime() : 0
+                            timestamp: tweetData.created_at ? new Date(tweetData.created_at).getTime() : 0,
+                            kind: mode.key === 'likes' ? 'like' : (isReply ? 'reply' : 'tweet'),
+                            author: author,
+                            replyTo: tweetData.in_reply_to_screen_name || null
                         });
                     }
                     return;
@@ -377,6 +566,7 @@
             };
             
             walker(obj);
+            this.state.cursor = nextCursor;
             this.renderList();
         }
 
@@ -401,16 +591,28 @@
                 ? `${dateObj.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }).toUpperCase()} · ${dateObj.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}`
                 : 'Unknown Date';
 
+                const typeClass = item.kind === 'like' ? 'trt-type-like' : (item.kind === 'reply' ? 'trt-type-reply' : 'trt-type-tweet');
+                const typeLabel = item.kind === 'like' ? 'Like' : (item.kind === 'reply' ? 'Reply' : 'Tweet');
+                const authorLine = item.kind === 'like' && item.author
+                    ? `<div class="trt-card-author">@${item.author}</div>`
+                    : (item.kind === 'reply' && item.replyTo
+                        ? `<div class="trt-card-author">Replying to @${item.replyTo}</div>`
+                        : '');
+
                 return `
                 <div class="trt-card" id="card-${item.id}">
                     <div>
                         <div class="trt-card-meta">
-                            <span class="trt-id-badge">${item.id}</span>
+                            <span>
+                                <span class="trt-id-badge">${item.id}</span>
+                                <span class="trt-type-badge ${typeClass}">${typeLabel}</span>
+                            </span>
                             <input type="checkbox" class="trt-checkbox" data-tid="${item.id}" ${this.state.queue.has(item.id) ? 'checked' : ''}>
                         </div>
                         <div class="trt-card-date-container">
                         <div class="trt-card-date">${formattedDateTime}</div>
                         </div>
+                        ${authorLine}
                         <div class="trt-card-body">${item.text}</div>
                     </div>
                     <a href="https://x.com/i/status/${item.id}" target="_blank" class="trt-view-btn">View Live</a>
@@ -427,25 +629,34 @@
                 };
             });
             this.updateCounters();
+            this.syncModeUI();
         }
 
         /**
          * Updates UI labels with current state counts.
          */
         updateCounters() {
+            const mode = this.getModeConfig();
             const cur = this.get('trt-current-count');
             const sel = this.get('trt-count');
             const del = this.get('trt-deleted-count');
             const btn = this.get('trt-delete-btn');
+            const loadMore = this.get('trt-load-more');
 
             if (cur) cur.innerText = this.state.vault.size;
             if (sel) sel.innerText = this.state.queue.size;
             if (del) del.innerText = this.state.deleted.size;
             
             if (btn) {
-                btn.disabled = this.state.queue.size === 0;
+                btn.disabled = this.state.queue.size === 0 || this.state.isActing;
                 btn.style.opacity = btn.disabled ? "0.5" : "1";
-                btn.innerText = `Delete ${this.state.queue.size} Selected Items`;
+                btn.innerText = `${mode.actionVerb} ${this.state.queue.size} Selected Items`;
+            }
+
+            if (loadMore) {
+                loadMore.disabled = !this.state.cursor || this.state.isFetching;
+                loadMore.style.opacity = loadMore.disabled ? "0.5" : "1";
+                loadMore.innerText = this.state.cursor ? "Load More" : "No More";
             }
         }
 
@@ -464,47 +675,64 @@
         }
 
         /**
-         * Processes the deletion queue sequentially with artificial delays 
+         * Processes the deletion / unlike queue sequentially with artificial delays 
          * to avoid overwhelming the platform and to align with normal interactive usage patterns.
-         * All deletions require explicit user confirmation before execution.
+         * All actions require explicit user confirmation before execution.
          */
-        async executeDeletion() {
-            const target = this.auth.endpoints['DeleteTweet'];
-            if (!target) return this.log("<span class='trt-error-text'>Delete Endpoint Missing</span>");
+        async executeAction() {
+            if (this.state.isActing) return;
+
+            const mode = this.getModeConfig();
+            const target = this.auth.endpoints[mode.actionOp];
+            if (!target) return this.log(`<span class='trt-error-text'>${mode.actionOp} Endpoint Missing</span>`);
             
             // Final user confirmation
-            if (!confirm(`Confirm: Delete ${this.state.queue.size} posts permanently?`)) return;
+            if (!confirm(`Confirm: ${mode.actionVerb} ${this.state.queue.size} ${mode.confirmNoun} permanently?`)) return;
+
+            this.state.isActing = true;
+            this.updateCounters();
             
             for (let id of Array.from(this.state.queue)) {
-                this.log(`Executing deletion: ${id}...`);
+                this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`);
                 try {
                     const r = await fetch(`https://x.com${target.endpoint}`, {
                         method: 'POST',
                         headers: { 
                             "authorization": this.auth.bearer, 
                             "x-csrf-token": this.auth.csrf, 
-                            "content-type": "application/json" 
+                            "content-type": "application/json",
+                            "x-twitter-active-user": "yes",
+                            "x-twitter-auth-type": "OAuth2Session"
                         },
+                        credentials: "include",
                         body: JSON.stringify({ 
                             variables: { tweet_id: id, dark_request: false }, 
                             queryId: target.queryId 
                         })
                     });
                     
-                    if (r.ok) {
+                    if (r.ok || r.status === 404) {
                         this.state.deleted.add(id);
                         this.state.vault.delete(id);
                         this.state.queue.delete(id);
                         // Remove the card from UI immediately
                         document.getElementById(`card-${id}`)?.remove();
                         this.updateCounters();
+                    } else if (r.status === 429) {
+                        this.log("<span class='trt-error-text'>Rate limited — waiting 60s...</span>");
+                        await new Promise(res => setTimeout(res, 60000));
+                        continue;
+                    } else {
+                        console.error(`Action failed for ${id}: HTTP ${r.status}`);
                     }
                 } catch (e) {
-                    console.error("Deletion Error:", e);
+                    console.error("Action Error:", e);
                 }
                 // Rate-limiting safety: 600ms delay between operations
                 await new Promise(res => setTimeout(res, 600));
             }
+            this.state.isActing = false;
+            this.updateCounters();
             this.log("Batch Complete");
         }
     }
