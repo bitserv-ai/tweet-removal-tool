@@ -34,6 +34,8 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 - 📅 **Keep last N days:** One-click multi-select for everything older than 7 / 14 / 30 / 90 days (recent items stay kept).  
 - 🔁 **Auto-clean until period:** Keeps loading older pages and deleting/unliking until the keep-last boundary is reached (stop anytime).  
 - ✅ **Ack-checked mutations:** Deletes/unlikes only count after a real GraphQL success payload (not bare HTTP 200).  
+
+- ✅ **Ack-checked mutations:** Deletes/unlikes only count after a real GraphQL success payload (not bare HTTP 200).  
 - ⚡ **No API keys:** Works immediately by mirroring official web requests. No developer account or API access is required.
 - 🎯 **User-controlled:** Review each item individually before deletion, unlike blind bulk deletion tools.
 
