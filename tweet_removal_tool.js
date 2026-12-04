@@ -1,5 +1,5 @@
 /**
- * Advanced Tweet Removal Tool — v1.6.6
+ * Advanced Tweet Removal Tool — v2.0.0
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -29,6 +29,8 @@
  * v1.6.6: Snowflake sortIndex decode for likes/reposts; honest likes auto-clean consent;
  * discovery live≠fallback; identity re-resolve; GET 429 backoff; bundle fetch timeout;
  * abort prefetch before manual batch; sticky included selections; README align.
+ * v2.0.0: public release rename + replies/reposts/likes, retention auto-clean, hardened
+ * abort/ack/discovery model (cumulative 1.6.x).
  */
 (function () {
     // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
@@ -38,7 +40,7 @@
     // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '1.6.6';
+    const VERSION = '2.0.0';
     const DAY_MS = 24 * 60 * 60 * 1000;
     const ACTION_DELAY_MS = 600;
     const RATE_LIMIT_WAIT_MS = 60_000;
