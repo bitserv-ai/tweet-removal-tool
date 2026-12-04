@@ -1,5 +1,5 @@
 /**
- * Advanced Tweet Removal Tool — v1.6.4
+ * Advanced Tweet Removal Tool — v1.6.5
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -23,6 +23,8 @@
  * light render delegation.
  * v1.6.4: registry discovery runs on its own abort signal and locks init/mode/retain
  * controls while starting; aborted discovery never installs fallback registry.
+ * v1.6.5: decode X's HTML-entity-encoded full_text once (no HTML injection) before
+ * escaping; restore card/button hover transitions and small layout polish.
  */
 (function () {
     // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
@@ -32,7 +34,7 @@
     // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '1.6.4';
+    const VERSION = '1.6.5';
     const DAY_MS = 24 * 60 * 60 * 1000;
     const ACTION_DELAY_MS = 600;
     const RATE_LIMIT_WAIT_MS = 60_000;
@@ -193,6 +195,22 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+
+    const NAMED_ENTITIES = new Map([
+        ['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"]
+    ]);
+    // Single-pass decode (never re-scans output, so `&amp;lt;` -> `&lt;`). Pure string
+    // work: nothing is parsed as HTML. Callers must still escapeHtml before innerHTML.
+    const decodeEntities = (value) => String(value ?? '').replace(
+        /&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]+));/g,
+        (match, dec, hex, name) => {
+            if (name) return NAMED_ENTITIES.get(name) ?? match;
+            const cp = dec != null ? parseInt(dec, 10) : parseInt(hex, 16);
+            const valid = Number.isInteger(cp) && cp > 0 && cp <= 0x10FFFF
+                && !(cp >= 0xD800 && cp <= 0xDFFF);
+            return valid ? String.fromCodePoint(cp) : match;
+        }
+    );
 
     const formatTweetDate = (dateStr) => {
         if (!dateStr) return 'Unknown Date';
@@ -356,7 +374,7 @@
         const legacy = result.legacy || result;
         const userId = legacy.user_id_str || result.core?.user_results?.result?.rest_id;
         const id = result.rest_id || legacy.id_str;
-        const text = legacy.full_text || legacy.text || '';
+        const text = decodeEntities(legacy.full_text || legacy.text || '');
         if (!id || !text) return null;
 
         const isReply = !!(legacy.in_reply_to_status_id_str || legacy.in_reply_to_user_id_str);
@@ -470,14 +488,14 @@
         .trt-header { padding: 24px; border-bottom: 1px solid #2f3336; }
         .trt-title-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
         .trt-title-wrap { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-        .trt-title { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; color: #1d9bf0; text-transform: uppercase; }
+        .trt-title { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; color: #1d9bf0; text-transform: uppercase; min-width: 0; overflow-wrap: anywhere; }
         .trt-version { font-size: 11px; font-weight: 600; color: #71767b; font-family: ui-monospace, monospace; }
         #trt-status { font-size: 12px; color: #71767b; font-family: ui-monospace, monospace; }
         #trt-status.trt-status-error { color: #f4212e; font-weight: bold; }
         #trt-status.trt-status-ok { color: #00ba7c; }
         #trt-status.trt-status-busy { color: #1d9bf0; }
         #trt-status.trt-status-busy::before { content: '● '; animation: pulse 2s infinite; font-weight: bold; }
-        .trt-close { background: #202327; border: none; color: #fff; width: 32px; height: 32px; border-radius: 50%; cursor: pointer; }
+        .trt-close { background: #202327; border: none; color: #fff; width: 32px; height: 32px; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0; transition: 0.2s; }
         .trt-close:hover { background: #f4212e; }
         .trt-content { flex: 1; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #333 transparent; }
         .trt-content-inner { padding: 0 16px; }
@@ -500,26 +518,28 @@
         .trt-retain-btn:hover { border-color: #f4212e; color: #f4212e; }
         .trt-retain-btn.active { background: #f4212e; border-color: #f4212e; color: #fff; }
         .trt-card.trt-kept { opacity: 0.55; }
-        .trt-btn { width: 100%; padding: 12px; border: none; border-radius: 99px; font-weight: 700; font-size: 13px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; }
+        .trt-btn { width: 100%; padding: 12px; border: none; border-radius: 99px; font-weight: 700; font-size: 13px; cursor: pointer; transition: 0.2s; display: flex; align-items: center; justify-content: center; gap: 6px; }
         .trt-btn-blue { background: #1d9bf0; color: #fff; }
         .trt-btn-red { background: #f4212e; color: #fff; }
         .trt-btn-outline { background: transparent; border: 1px solid #536471; color: #fff; font-size: 11px; padding: 8px; }
         .trt-btn:disabled { opacity: 0.5; cursor: not-allowed; }
         #trt-list-items { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding-bottom: 20px; }
-        .trt-card { background: #16181c; border: 1px solid #2f3336; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; justify-content: space-between; min-height: 160px; }
-        .trt-card-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 6px; }
-        .trt-id-badge { font-size: 9px; color: #fff; font-family: ui-monospace, monospace; background: #000; padding: 4px 8px; border-radius: 4px; border: 1px solid #333; }
-        .trt-type-badge { font-size: 9px; font-weight: 700; text-transform: uppercase; padding: 3px 6px; border-radius: 4px; margin-left: 6px; }
+        .trt-card { background: #16181c; border: 1px solid #2f3336; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; justify-content: space-between; min-height: 160px; transition: 0.2s; }
+        .trt-card:hover { border-color: #444; background: #1c1f23; }
+        .trt-card-meta { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; gap: 6px; }
+        .trt-card-meta-left { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; flex: 1 1 auto; }
+        .trt-id-badge { font-size: 9px; color: #fff; font-family: ui-monospace, monospace; background: #000; padding: 4px 8px; border-radius: 4px; border: 1px solid #333; letter-spacing: 0.5px; }
+        .trt-type-badge { font-size: 9px; font-weight: 700; text-transform: uppercase; padding: 3px 6px; border-radius: 4px; }
         .trt-type-reply { background: rgba(29,155,240,0.15); color: #1d9bf0; border: 1px solid rgba(29,155,240,0.35); }
         .trt-type-like { background: rgba(249,24,128,0.15); color: #f91880; border: 1px solid rgba(249,24,128,0.35); }
         .trt-type-repost { background: rgba(0,186,124,0.15); color: #00ba7c; border: 1px solid rgba(0,186,124,0.35); }
         .trt-type-tweet { background: rgba(113,118,123,0.2); color: #cfd9de; border: 1px solid #38444d; }
-        .trt-checkbox { width: 18px; height: 18px; cursor: pointer; accent-color: #1d9bf0; flex-shrink: 0; }
+        .trt-checkbox { width: 18px; height: 18px; margin: 0; cursor: pointer; accent-color: #1d9bf0; flex-shrink: 0; }
         .trt-card-date { font-size: 11px; color: #1d9bf0; font-weight: 700; margin-bottom: 8px; }
         .trt-card-date.trt-date-unknown { color: #f4212e; }
         .trt-card-author { font-size: 11px; color: #71767b; margin-bottom: 6px; }
         .trt-card-body { line-height: 1.4; font-size: 12px; color: #e7e9ea; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; margin-bottom: 10px; }
-        .trt-view-btn { font-size: 10px; background: #2f3336; color: #fff; border-radius: 4px; padding: 4px 8px; text-decoration: none; font-weight: 600; align-self: flex-start; }
+        .trt-view-btn { font-size: 10px; background: #2f3336; color: #fff; border-radius: 4px; padding: 4px 8px; border: none; cursor: pointer; text-decoration: none; display: inline-block; text-align: center; font-weight: 600; transition: 0.2s; align-self: flex-start; }
         .trt-footer { padding: 20px; border-top: 1px solid #2f3336; background: #000; }
         @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
         .trt-row { display: flex; gap: 6px; margin-top: 8px; justify-content: center; }
@@ -1519,7 +1539,7 @@
                 <div class="trt-card" id="card-${escapeHtml(item.id)}" data-tid="${escapeHtml(item.id)}">
                     <div>
                         <div class="trt-card-meta">
-                            <span>
+                            <span class="trt-card-meta-left">
                                 <span class="trt-id-badge">${escapeHtml(item.id)}</span>
                                 <span class="trt-type-badge ${typeClass}">${typeLabel}</span>
                             </span>

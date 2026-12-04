@@ -6,14 +6,14 @@
 
 **Advanced Tweet Removal Tool** is a modern, **local-first Chrome extension** for reviewing and selectively removing your X (formerly Twitter) activity: tweets, replies, reposts, and likes. There are **no external servers, no subscriptions, and no data collection**. Every action runs directly inside your browser.
 
-**Current version: `1.6.4`** (see `manifest.json`)
+**Current version: `1.6.5`** (see `manifest.json`)
 
 > **Fork notice:** This project is a fork of [iteratequickly/Tweet-Removal-Tool](https://github.com/iteratequickly/Tweet-Removal-Tool). It extends the original with replies, reposts, likes, keep-last-N-days retention, auto-clean, and a hardened mutation/abort model.
 
 > **Disclaimer:** This project is not affiliated with, endorsed by, or supported by Twitter/X. It operates locally within your browser and mirrors official web requests to assist with manual activity management.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-1.6.4-1d9bf0)](manifest.json)
+[![Version](https://img.shields.io/badge/Version-1.6.5-1d9bf0)](manifest.json)
 [![Chrome Version](https://img.shields.io/badge/Chrome-88%2B-blue)](https://www.google.com/chrome/)
 [![Platform Support](https://img.shields.io/badge/Platforms-Chrome%2C%20Edge%2C%20Brave%2C%20Opera%2C%20Vivaldi-green)](https://www.google.com/chrome/)
 
@@ -61,7 +61,7 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 
 ### Installation
 
-1. **Get the extension (v1.6.4):**
+1. **Get the extension (v1.6.5):**
    - Clone this repository, or use **Code → Download ZIP** on GitHub for the branch you want
    - Extract/keep the folder in a permanent location (do not delete it after loading!)
 
