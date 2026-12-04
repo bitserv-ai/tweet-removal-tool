@@ -1,5 +1,5 @@
 /**
- * TweetRemovalTool — v1.6.2
+ * TweetRemovalTool — v1.6.3
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -18,6 +18,9 @@
  * honest auth/429/skip logs; abortable request timeouts.
  * v1.6.2 (F5/F6/F7/F12): like/repost entry time via sortIndex; pin fetch op+cursor;
  * raw-entry idle/end detection; twid identity gate before mutations.
+ * v1.6.3 (F11/F13–F16/F18–F22): prefetch abort on retain clear; skip deleted on ingest;
+ * partial GraphQL errors; textContent log; DeleteRetweet source guard; origin-aware API;
+ * light render delegation.
  */
 (function () {
     // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
@@ -27,7 +30,7 @@
     // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '1.6.2';
+    const VERSION = '1.6.3';
     const DAY_MS = 24 * 60 * 60 * 1000;
     const ACTION_DELAY_MS = 600;
     const RATE_LIMIT_WAIT_MS = 60_000;
@@ -95,6 +98,8 @@
     const RETAIN_DAYS = [7, 14, 30, 90];
     const DEFAULT_RETAIN_HINT = 'Keeps the last N days. The selected period stays locked until auto-clean finishes processing everything older.';
 
+    // Best-effort feature flags for timeline GETs. Live-discovered queryIds are preferred
+    // (see resolveFetchTargets); FEATURES are not extracted per-op from X bundles (F15 residual).
     const FEATURES = {
         rweb_video_screen_enabled: false,
         rweb_cashtags_enabled: true,
@@ -232,6 +237,13 @@
         endpoint: `/i/api/graphql/${queryId}/${name}`,
         source
     });
+
+    /** Same-origin API base (x.com or twitter.com) so fetches match the signed-in host. */
+    const apiOrigin = () => {
+        const origin = typeof location !== 'undefined' ? location.origin : '';
+        if (origin === 'https://x.com' || origin === 'https://twitter.com') return origin;
+        return 'https://x.com';
+    };
 
     /* ── GraphQL discovery ─────────────────────────────────────────────── */
 
@@ -455,6 +467,10 @@
         .trt-title { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; color: #1d9bf0; text-transform: uppercase; }
         .trt-version { font-size: 11px; font-weight: 600; color: #71767b; font-family: ui-monospace, monospace; }
         #trt-status { font-size: 12px; color: #71767b; font-family: ui-monospace, monospace; }
+        #trt-status.trt-status-error { color: #f4212e; font-weight: bold; }
+        #trt-status.trt-status-ok { color: #00ba7c; }
+        #trt-status.trt-status-busy { color: #1d9bf0; }
+        #trt-status.trt-status-busy::before { content: '● '; animation: pulse 2s infinite; font-weight: bold; }
         .trt-close { background: #202327; border: none; color: #fff; width: 32px; height: 32px; border-radius: 50%; cursor: pointer; }
         .trt-close:hover { background: #f4212e; }
         .trt-content { flex: 1; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #333 transparent; }
@@ -500,8 +516,6 @@
         .trt-view-btn { font-size: 10px; background: #2f3336; color: #fff; border-radius: 4px; padding: 4px 8px; text-decoration: none; font-weight: 600; align-self: flex-start; }
         .trt-footer { padding: 20px; border-top: 1px solid #2f3336; background: #000; }
         @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
-        .trt-pulse { color: #1d9bf0; animation: pulse 2s infinite; font-weight: bold; }
-        .trt-error-text { color: #f4212e; font-weight: bold; }
         .trt-row { display: flex; gap: 6px; margin-top: 8px; justify-content: center; }
     </style>
     <div class="trt-header">
@@ -608,6 +622,7 @@
             this.runId = 0;
             this.abortController = new AbortController();
             this.destroyed = false;
+            this._listDelegated = false;
         }
 
         currentToken() {
@@ -699,7 +714,7 @@
             const detail = reason === 'mismatch'
                 ? 'twid does not match the verified session uid'
                 : 'twid cookie missing — sign in on x.com';
-            this.log(`<span class="trt-error-text">Identity check failed — ${detail}. Aborting run.</span>`);
+            this.log(`Identity check failed — ${detail}. Aborting run.`, { level: 'error' });
             const days = this.state.retainDays;
             this.abortRun();
             if (days != null) this.applyRetentionSelection();
@@ -711,16 +726,20 @@
             if (next) this.auth.csrf = next;
         }
 
-        log(msg, { busy = false } = {}) {
+        /** Status line: plain text only (no HTML). Styling via level CSS classes. */
+        log(msg, { level } = {}) {
             const el = this.$('trt-status');
             if (!el) return;
-            const pulsing = busy || /\b(ing|…|\.\.\.)\b/i.test(msg);
-            el.innerHTML = pulsing ? `<span class="trt-pulse">●</span> ${msg}` : msg;
+            const lvl = level === 'error' || level === 'ok' || level === 'busy' ? level : null;
+            el.classList.toggle('trt-status-error', lvl === 'error');
+            el.classList.toggle('trt-status-ok', lvl === 'ok');
+            el.classList.toggle('trt-status-busy', lvl === 'busy');
+            el.textContent = String(msg ?? '');
         }
 
         async start() {
             this.buildUI();
-            this.log('Analysing Registry...', { busy: true });
+            this.log('Analysing Registry...', { level: 'busy' });
             const disc = await this.discovery.discover({ signal: this.abortController.signal });
             if (this.destroyed) return;
             this.auth.bearer = disc.bearer;
@@ -733,7 +752,7 @@
                 const gaps = [...missing];
                 if (!this.auth.bearer) gaps.unshift('Bearer');
                 if (!hasReplies) gaps.push('UserRepliesTimeline|UserTweetsAndReplies');
-                this.log(`<span class="trt-error-text">Registry Error: Incomplete Discovery.${gaps.length ? ` Missing: ${gaps.join(', ')}` : ''}</span>`);
+                this.log(`Registry Error: Incomplete Discovery.${gaps.length ? ` Missing: ${gaps.join(', ')}` : ''}`, { level: 'error' });
                 return;
             }
 
@@ -743,7 +762,7 @@
 
             // F12: never claim Security Verified without a resolved session uid.
             if (!this.auth.uid) {
-                this.log('<span class="trt-error-text">Login required — open x.com while signed in, then reinject. twid/uid not detected.</span>');
+                this.log('Login required — open x.com while signed in, then reinject. twid/uid not detected.', { level: 'error' });
                 console.info('TRT op provenance', this.provenance);
                 return;
             }
@@ -751,10 +770,12 @@
             const { live, fallback } = this.provenance;
             const fallbackActions = ACTION_OPS.filter((op) => fallback.includes(op));
             if (!fallback.length) {
-                this.log(`Security Verified · Live ops: ${live.join(', ')}`);
+                this.log(`Security Verified · Live ops: ${live.join(', ')}`, { level: 'ok' });
             } else {
-                const cls = fallbackActions.length ? 'trt-error-text' : '';
-                this.log(`<span class="${cls}">Partially verified · Live ops: ${live.join(', ') || 'none'}; Fallback ops (may be stale): ${fallback.join(', ')}</span>`);
+                this.log(
+                    `Partially verified · Live ops: ${live.join(', ') || 'none'}; Fallback ops (may be stale): ${fallback.join(', ')}`,
+                    { level: fallbackActions.length ? 'error' : 'ok' }
+                );
             }
             console.info('TRT op provenance', this.provenance);
         }
@@ -885,13 +906,17 @@
                 return;
             }
             if (this.state.retainDays === days) {
+                // Clear retention and abort any in-flight prefetch (F11).
                 this.state.retainDays = null;
+                this.abortRun();
                 this.state.queue.clear();
                 this.applySelectionToUI();
                 this.syncAllUI();
                 this.log('Retention selection cleared');
                 return;
             }
+            // Switching period cancels a prior prefetch so a fresh run can start.
+            if (this.state.retainDays != null || this.state.isFetching) this.abortRun();
             this.state.retainDays = days;
             this.applyRetentionSelection();
             this.syncAllUI();
@@ -902,16 +927,21 @@
         async prefetchUntilOlder() {
             if (this.state.retainDays == null || this.state.isAutoRunning || this.state.isFetching) return;
             const token = this.currentToken();
+            const days = this.state.retainDays;
             let idle = 0;
             let pages = 0;
             while (pages < MAX_PREFETCH_PAGES && this.state.cursor && this.isRunCurrent(token)) {
+                // Abort if user cleared/changed retainDays (do not clear a user abort).
+                if (this.state.retainDays !== days) return;
                 if (this.countOlder() > 0) break;
                 const beforeSize = this.state.vault.size;
                 const beforeCursor = this.state.cursor;
                 const result = await this.fetchItems({ reset: false });
                 pages += 1;
                 if (!this.isRunCurrent(token) || result?.abandoned) return;
+                if (this.state.retainDays !== days) return;
                 if (result?.cursorCycle) break;
+                // Abandoned fetches return above — do not treat them as hard failures.
                 if (!result?.ok) {
                     idle += 1;
                     if (idle >= MAX_IDLE_PAGES) break;
@@ -924,7 +954,7 @@
                 if (raw > 0 || vaultProgress) {
                     idle = 0;
                     if (raw > 0 && !this.state.cursor) {
-                        this.log('<span class="trt-error-text">Prefetch stopped — page had tweets but no bottom cursor</span>');
+                        this.log('Prefetch stopped — page had tweets but no bottom cursor', { level: 'error' });
                         break;
                     }
                 } else {
@@ -934,10 +964,10 @@
                 this.applyRetentionSelection();
                 this.updateCounters();
             }
-            if (!this.isRunCurrent(token)) return;
+            if (!this.isRunCurrent(token) || this.state.retainDays !== days) return;
             this.log(this.state.queue.size > 0
-                ? `Ready: ${this.state.queue.size} older than ${this.state.retainDays}d selected`
-                : `No items older than ${this.state.retainDays}d in reachable timeline yet`);
+                ? `Ready: ${this.state.queue.size} older than ${days}d selected`
+                : `No items older than ${days}d in reachable timeline yet`);
             this.syncAutoUI();
         }
 
@@ -962,7 +992,7 @@
         async runAutoClean() {
             if (this.state.isAutoRunning || this.state.isActing) return;
             if (this.state.retainDays == null) {
-                return this.log('<span class="trt-error-text">Pick a keep-last period first (7/14/30/90)</span>');
+                return this.log('Pick a keep-last period first (7/14/30/90)', { level: 'error' });
             }
 
             const mode = this.mode();
@@ -986,13 +1016,13 @@
                     this.updateCounters();
 
                     if (this.state.queue.size > 0) {
-                        this.log(`Auto-clean: ${mode.actionVerb.toLowerCase()} ${this.state.queue.size} older than ${days}d...`, { busy: true });
+                        this.log(`Auto-clean: ${mode.actionVerb.toLowerCase()} ${this.state.queue.size} older than ${days}d...`, { level: 'busy' });
                         const batch = await this.processQueue(token);
                         if (!this.isRunCurrent(token)) return;
                         // F10: zero progress (or failed batch with nothing done/skipped) while queue remains → stop spinning.
                         if (!batch.ok || batch.done + batch.failed === 0) {
                             const stillQueued = this.state.queue.size;
-                            this.log(`<span class="trt-error-text">Auto-clean stopped — no progress on current batch${stillQueued ? ` (${stillQueued} still queued)` : ''}${batch.authFailed ? ' · auth failure' : ''}</span>`);
+                            this.log(`Auto-clean stopped — no progress on current batch${stillQueued ? ` (${stillQueued} still queued)` : ''}${batch.authFailed ? ' · auth failure' : ''}`, { level: 'error' });
                             break;
                         }
                         idle = 0;
@@ -1000,31 +1030,31 @@
                     }
 
                     if (!this.state.cursor) {
-                        this.log(`Auto-clean complete — timeline end · ${this.formatRunSummary(mode, days)}`);
+                        this.log(`Auto-clean complete — timeline end · ${this.formatRunSummary(mode, days)}`, { level: 'ok' });
                         break;
                     }
 
                     const beforeSize = this.state.vault.size;
                     const beforeCursor = this.state.cursor;
-                    this.log(`Auto-clean: loading older page… (${pages + 1})`, { busy: true });
+                    this.log(`Auto-clean: loading older page… (${pages + 1})`, { level: 'busy' });
                     const result = await this.fetchItems({ reset: false });
                     pages += 1;
                     if (!this.isRunCurrent(token) || result?.abandoned) return;
 
                     if (result?.authFailed) {
-                        this.log('<span class="trt-error-text">Auto-clean aborted — auth failure on timeline fetch</span>');
+                        this.log('Auto-clean aborted — auth failure on timeline fetch', { level: 'error' });
                         break;
                     }
 
                     if (result?.cursorCycle) {
-                        this.log(`Auto-clean complete — cursor cycle · ${this.formatRunSummary(mode, days)}`);
+                        this.log(`Auto-clean complete — cursor cycle · ${this.formatRunSummary(mode, days)}`, { level: 'ok' });
                         break;
                     }
 
                     if (!result?.ok) {
                         idle += 1;
                         if (idle >= MAX_IDLE_PAGES) {
-                            this.log(`<span class="trt-error-text">Auto-clean stopped — repeated fetch failures · ${this.formatRunSummary(mode, days)}</span>`);
+                            this.log(`Auto-clean stopped — repeated fetch failures · ${this.formatRunSummary(mode, days)}`, { level: 'error' });
                             break;
                         }
                         if (!await this.abortableSleep(1500, token)) return;
@@ -1037,7 +1067,7 @@
 
                     if (raw > 0 && !this.state.cursor) {
                         // Missing cursor with raw entries is an error, not a silent end.
-                        this.log(`<span class="trt-error-text">Auto-clean stopped — page returned ${raw} tweet entries but no bottom cursor · ${this.formatRunSummary(mode, days)}</span>`);
+                        this.log(`Auto-clean stopped — page returned ${raw} tweet entries but no bottom cursor · ${this.formatRunSummary(mode, days)}`, { level: 'error' });
                         break;
                     }
 
@@ -1046,12 +1076,12 @@
                     if (raw > 0 || vaultProgress) {
                         idle = 0;
                     } else if (!cursorProgress || !this.state.cursor) {
-                        this.log(`Auto-clean complete — timeline end · ${this.formatRunSummary(mode, days)}`);
+                        this.log(`Auto-clean complete — timeline end · ${this.formatRunSummary(mode, days)}`, { level: 'ok' });
                         break;
                     } else {
                         idle += 1;
                         if (idle >= MAX_IDLE_PAGES) {
-                            this.log(`Auto-clean complete — repeated idle pages · ${this.formatRunSummary(mode, days)}`);
+                            this.log(`Auto-clean complete — repeated idle pages · ${this.formatRunSummary(mode, days)}`, { level: 'ok' });
                             break;
                         }
                     }
@@ -1182,7 +1212,8 @@
 
         buildActionVariables(mode, id, item) {
             if (mode.actionOp === 'DeleteRetweet') {
-                return { source_tweet_id: item?.sourceTweetId || id, dark_request: false };
+                // Never send the wrapper/repost card id as source_tweet_id (F18).
+                return { source_tweet_id: item.sourceTweetId, dark_request: false };
             }
             if (mode.actionOp === 'UnfavoriteTweet') {
                 return { tweet_id: id };
@@ -1210,13 +1241,13 @@
 
         authHeaders({ json = false } = {}) {
             this.refreshCsrf();
+            // No Referer header — browsers strip/forbid it on fetch from extension page scripts.
             const headers = {
                 authorization: this.auth.bearer,
                 'x-csrf-token': this.auth.csrf,
                 'x-twitter-active-user': 'yes',
                 'x-twitter-auth-type': 'OAuth2Session',
-                'x-twitter-client-language': 'en',
-                referer: location.href || 'https://x.com/'
+                'x-twitter-client-language': 'en'
             };
             if (json) headers['content-type'] = 'application/json';
             return headers;
@@ -1259,7 +1290,7 @@
             const mode = MODES[modeKey];
             let targets = this.resolveFetchTargets(mode);
             if (!targets.length) {
-                this.log(`<span class="trt-error-text">${(mode.fetchOps || []).join('/')} Endpoint Missing</span>`);
+                this.log(`${(mode.fetchOps || []).join('/')} Endpoint Missing`, { level: 'error' });
                 return empty;
             }
 
@@ -1273,7 +1304,7 @@
                 return empty;
             } else if (this.state.seenCursors.has(this.state.cursor)) {
                 if (!this.state.isAutoRunning) {
-                    this.log('<span class="trt-error-text">Cursor cycle detected — stopping pagination</span>');
+                    this.log('Cursor cycle detected — stopping pagination', { level: 'error' });
                 }
                 return { ...empty, ok: true, cursorCycle: true };
             }
@@ -1281,7 +1312,7 @@
             if (!reset && this.state.activeFetchOp) {
                 targets = targets.filter((t) => t.name === this.state.activeFetchOp);
                 if (!targets.length) {
-                    this.log(`<span class="trt-error-text">Pinned fetch op ${escapeHtml(this.state.activeFetchOp)} missing — reset search</span>`);
+                    this.log(`Pinned fetch op ${this.state.activeFetchOp} missing — reset search`, { level: 'error' });
                     return empty;
                 }
             }
@@ -1292,7 +1323,7 @@
             this.state.isFetching = true;
             this.syncAutoUI();
             if (!this.state.isAutoRunning) {
-                this.log(`Scanning ${mode.label} for @${this.auth.handle}...`, { busy: true });
+                this.log(`Scanning ${mode.label} for @${this.auth.handle}...`, { level: 'busy' });
             }
 
             const requestCursor = this.state.cursor;
@@ -1302,6 +1333,7 @@
             let rawTweetEntries = 0;
             let cursorMissingWithEntries = false;
             let cursorCycle = false;
+            const origin = apiOrigin();
 
             try {
                 for (const target of targets) {
@@ -1310,7 +1342,7 @@
                     }
                     // Never attach another op's cursor: on reset cursor is null; otherwise only pinned op runs.
                     const variables = this.buildVariables();
-                    const url = `https://x.com${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
+                    const url = `${origin}${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
                     try {
                         const r = await fetch(url, {
                             headers: this.authHeaders({ json: true }),
@@ -1322,7 +1354,7 @@
                         }
                         if (r.status === 401 || r.status === 403) {
                             lastError = new Error(`${target.name} auth HTTP ${r.status}`);
-                            this.log(`<span class="trt-error-text">Auth failure (HTTP ${r.status}) — refresh the page and sign in again</span>`);
+                            this.log(`Auth failure (HTTP ${r.status}) — refresh the page and sign in again`, { level: 'error' });
                             return { ...empty, authFailed: true };
                         }
                         if (!r.ok) {
@@ -1333,9 +1365,16 @@
                         if (isStale()) {
                             return { ...empty, abandoned: true };
                         }
-                        if (data?.errors?.length) {
-                            lastError = new Error(`${target.name}: ${data.errors[0].message || 'GraphQL error'}`);
+
+                        // F14: if timeline data is present, parse even when GraphQL errors are attached.
+                        const gqlErrors = Array.isArray(data?.errors) ? data.errors : [];
+                        const hasTimelineData = !!(data && data.data);
+                        if (gqlErrors.length && !hasTimelineData) {
+                            lastError = new Error(`${target.name}: ${gqlErrors[0].message || 'GraphQL error'}`);
                             continue;
+                        }
+                        if (gqlErrors.length) {
+                            console.warn('TRT GraphQL errors (partial timeline kept)', target.name, gqlErrors);
                         }
 
                         const before = this.state.vault.size;
@@ -1346,7 +1385,11 @@
                             uid: this.auth.uid
                         });
                         rawTweetEntries = parsed.rawTweetEntries || 0;
-                        for (const item of parsed.items) this.state.vault.set(item.id, item);
+                        // F13: never re-ingest IDs already successfully deleted this session.
+                        for (const item of parsed.items) {
+                            if (this.state.deleted.has(item.id)) continue;
+                            this.state.vault.set(item.id, item);
+                        }
 
                         if (requestCursor) this.state.seenCursors.add(requestCursor);
                         if (parsed.cursor && this.state.seenCursors.has(parsed.cursor)) {
@@ -1355,7 +1398,7 @@
                         this.state.cursor = parsed.cursor;
                         cursorMissingWithEntries = rawTweetEntries > 0 && !parsed.cursor;
                         if (cursorMissingWithEntries && !this.state.isAutoRunning) {
-                            this.log(`<span class="trt-error-text">Timeline page via ${target.name} had ${rawTweetEntries} tweet entries but no bottom cursor</span>`);
+                            this.log(`Timeline page via ${target.name} had ${rawTweetEntries} tweet entries but no bottom cursor`, { level: 'error' });
                         }
 
                         this.renderList();
@@ -1383,7 +1426,7 @@
 
                 if (!succeeded) {
                     const detail = lastError?.message ? ` (${lastError.message})` : '';
-                    this.log(`<span class="trt-error-text">Fetch Failed${detail}</span>`);
+                    this.log(`Fetch Failed${detail}`, { level: 'error' });
                 }
                 return {
                     ok: succeeded,
@@ -1399,26 +1442,18 @@
             }
         }
 
-        renderList() {
-            this.$('trt-setup-ui').style.display = 'none';
-            this.$('trt-list-ui').style.display = 'block';
-            this.$('trt-actions').style.display = 'block';
-
-            const list = this.$('trt-list-items');
-            if (!list) return;
-
-            const sorted = [...this.state.vault.values()].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-            list.innerHTML = sorted.map((item) => {
-                const typeClass = `trt-type-${item.kind === 'like' ? 'like' : item.kind === 'reply' ? 'reply' : item.kind === 'repost' ? 'repost' : 'tweet'}`;
-                const typeLabel = item.kind === 'like' ? 'Like' : item.kind === 'reply' ? 'Reply' : item.kind === 'repost' ? 'Repost' : 'Tweet';
-                const dateUnknown = !this.hasValidTimestamp(item);
-                const authorLine = (item.kind === 'like' || item.kind === 'repost') && item.author
-                    ? `<div class="trt-card-author">@${escapeHtml(item.author)}</div>`
-                    : (item.kind === 'reply' && item.replyTo
-                        ? `<div class="trt-card-author">Replying to @${escapeHtml(item.replyTo)}</div>`
-                        : '');
-                return `
-                <div class="trt-card" id="card-${escapeHtml(item.id)}">
+        cardHtml(item) {
+            const typeClass = `trt-type-${item.kind === 'like' ? 'like' : item.kind === 'reply' ? 'reply' : item.kind === 'repost' ? 'repost' : 'tweet'}`;
+            const typeLabel = item.kind === 'like' ? 'Like' : item.kind === 'reply' ? 'Reply' : item.kind === 'repost' ? 'Repost' : 'Tweet';
+            const dateUnknown = !this.hasValidTimestamp(item);
+            const authorLine = (item.kind === 'like' || item.kind === 'repost') && item.author
+                ? `<div class="trt-card-author">@${escapeHtml(item.author)}</div>`
+                : (item.kind === 'reply' && item.replyTo
+                    ? `<div class="trt-card-author">Replying to @${escapeHtml(item.replyTo)}</div>`
+                    : '');
+            const statusOrigin = apiOrigin();
+            return `
+                <div class="trt-card" id="card-${escapeHtml(item.id)}" data-tid="${escapeHtml(item.id)}">
                     <div>
                         <div class="trt-card-meta">
                             <span>
@@ -1431,28 +1466,60 @@
                         ${authorLine}
                         <div class="trt-card-body">${escapeHtml(item.text)}</div>
                     </div>
-                    <a href="https://x.com/i/status/${encodeURIComponent(item.id)}" target="_blank" rel="noopener noreferrer" class="trt-view-btn">View Live</a>
+                    <a href="${statusOrigin}/i/status/${encodeURIComponent(item.id)}" target="_blank" rel="noopener noreferrer" class="trt-view-btn">View Live</a>
                 </div>`;
-            }).join('');
+        }
 
-            list.querySelectorAll('.trt-checkbox').forEach((cb) => {
-                cb.onchange = (e) => {
-                    const id = e.target.dataset.tid;
-                    // Honored by processQueue via queue.has; excluded survives retention rebuilds.
-                    if (e.target.checked) {
-                        this.state.excluded.delete(id);
-                        this.state.queue.add(id);
-                    } else {
-                        this.state.excluded.add(id);
-                        this.state.queue.delete(id);
-                    }
-                    if (this.state.retainDays != null && !(this.state.isActing && !this.state.isAutoRunning)) {
-                        this.applySelectionToUI();
-                    }
-                    this.updateCounters();
-                    this.syncRetainUI();
-                };
+        bindListDelegation(list) {
+            if (this._listDelegated || !list) return;
+            this._listDelegated = true;
+            list.addEventListener('change', (e) => {
+                const cb = e.target?.closest?.('.trt-checkbox');
+                if (!cb || !list.contains(cb)) return;
+                const id = cb.dataset.tid;
+                if (!id) return;
+                // Honored by processQueue via queue.has; excluded survives retention rebuilds.
+                if (cb.checked) {
+                    this.state.excluded.delete(id);
+                    this.state.queue.add(id);
+                } else {
+                    this.state.excluded.add(id);
+                    this.state.queue.delete(id);
+                }
+                if (this.state.retainDays != null && !(this.state.isActing && !this.state.isAutoRunning)) {
+                    this.applySelectionToUI();
+                }
+                this.updateCounters();
+                this.syncRetainUI();
             });
+        }
+
+        renderList() {
+            this.$('trt-setup-ui').style.display = 'none';
+            this.$('trt-list-ui').style.display = 'block';
+            this.$('trt-actions').style.display = 'block';
+
+            const list = this.$('trt-list-items');
+            if (!list) return;
+            this.bindListDelegation(list);
+
+            const sorted = [...this.state.vault.values()].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            const existing = [...list.querySelectorAll('.trt-card')];
+            const existingIds = existing.map((el) => el.dataset.tid || el.id.replace(/^card-/, ''));
+
+            // F22: skip rebuild when the visible set/order is unchanged (checkbox updates only).
+            if (existingIds.length === sorted.length && existingIds.every((id, i) => id === sorted[i].id)) {
+                // fall through to selection sync
+            } else if (
+                existingIds.length > 0
+                && existingIds.length < sorted.length
+                && existingIds.every((id, i) => id === sorted[i].id)
+            ) {
+                // Load More typically appends older items at the end of newest-first order.
+                list.insertAdjacentHTML('beforeend', sorted.slice(existingIds.length).map((item) => this.cardHtml(item)).join(''));
+            } else {
+                list.innerHTML = sorted.map((item) => this.cardHtml(item)).join('');
+            }
 
             // Avoid rewriting the mutation queue mid-manual-batch (Load More is also gated).
             if (this.state.retainDays != null && !(this.state.isActing && !this.state.isAutoRunning)) {
@@ -1543,16 +1610,17 @@
             const result = await this.processQueue(token);
             if (!this.isRunCurrent(token)) return;
             if (result.identityFailed) {
-                this.log(`<span class="trt-error-text">Batch aborted — identity check failed · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped</span>`);
+                this.log(`Batch aborted — identity check failed · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped`, { level: 'error' });
                 return;
             }
             if (result.authFailed) {
-                this.log(`<span class="trt-error-text">Batch aborted — auth failure · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped</span>`);
+                this.log(`Batch aborted — auth failure · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped`, { level: 'error' });
                 return;
             }
             this.log(result.ok
                 ? `Batch Complete · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped/failed`
-                : `Batch stopped · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped/failed`);
+                : `Batch stopped · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped/failed`,
+            { level: result.ok ? 'ok' : 'error' });
         }
 
         skipQueueItem(id) {
@@ -1572,7 +1640,7 @@
             const mode = this.mode();
             const target = this.auth.endpoints[mode.actionOp];
             if (!target) {
-                this.log(`<span class="trt-error-text">${mode.actionOp} Endpoint Missing</span>`);
+                this.log(`${mode.actionOp} Endpoint Missing`, { level: 'error' });
                 return { ok: false, done: 0, failed: 0, authFailed: false, identityFailed: false };
             }
 
@@ -1589,6 +1657,7 @@
             let done = 0;
             let failed = 0;
             let authFailed = false;
+            const origin = apiOrigin();
 
             try {
                 for (const id of [...this.state.queue]) {
@@ -1602,7 +1671,10 @@
                     }
 
                     const item = this.state.vault.get(id);
-                    if (mode.actionOp === 'DeleteRetweet' && !(item?.sourceTweetId || id)) {
+                    // F18: DeleteRetweet requires sourceTweetId — never send the wrapper id.
+                    if (mode.actionOp === 'DeleteRetweet' && !item?.sourceTweetId) {
+                        console.warn('TRT skip DeleteRetweet — missing sourceTweetId', id);
+                        this.log(`Unrepost skipped — missing source tweet id for ${id}`, { level: 'error' });
                         this.skipQueueItem(id);
                         failed += 1;
                         continue;
@@ -1614,9 +1686,9 @@
 
                     while (!completed && this.isRunCurrent(token) && this.state.queue.has(id)) {
                         attempts += 1;
-                        this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`, { busy: true });
+                        this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`, { level: 'busy' });
                         try {
-                            const r = await fetch(`https://x.com${target.endpoint}`, {
+                            const r = await fetch(`${origin}${target.endpoint}`, {
                                 method: 'POST',
                                 headers: this.authHeaders({ json: true }),
                                 credentials: 'include',
@@ -1628,7 +1700,7 @@
                             // Auth circuit breaker: abort the whole run; do not silently skip remaining IDs.
                             if (r.status === 401 || r.status === 403) {
                                 console.error('TRT auth failure', r.status, id);
-                                this.log(`<span class="trt-error-text">Auth failure (HTTP ${r.status}) — aborting run. Refresh and sign in again.</span>`);
+                                this.log(`Auth failure (HTTP ${r.status}) — aborting run. Refresh and sign in again.`, { level: 'error' });
                                 authFailed = true;
                                 const days = this.state.retainDays;
                                 this.abortRun();
@@ -1653,7 +1725,7 @@
                             } else if (r.status === 429) {
                                 const waitMs = rateLimitWaitMs(r);
                                 const waitSec = Math.round(waitMs / 1000);
-                                this.log(`<span class="trt-error-text">Rate limited — waiting ${waitSec}s, then retrying...</span>`);
+                                this.log(`Rate limited — waiting ${waitSec}s, then retrying...`, { level: 'error' });
                                 if (!await this.abortableSleep(waitMs, token)) break;
                                 if (attempts >= MAX_ACTION_ATTEMPTS) {
                                     this.skipQueueItem(id);
@@ -1664,7 +1736,7 @@
                                 // Transient server / gateway errors: limited retries then skip.
                                 console.warn('TRT transient action failure', id, r.status);
                                 if (attempts >= MAX_ACTION_ATTEMPTS) {
-                                    this.log(`<span class="trt-error-text">${mode.actionVerb} skipped after retries: HTTP ${r.status}</span>`);
+                                    this.log(`${mode.actionVerb} skipped after retries: HTTP ${r.status}`, { level: 'error' });
                                     this.skipQueueItem(id);
                                     failed += 1;
                                     completed = true;
@@ -1676,7 +1748,7 @@
                                 const detail = payload?.errors?.[0]?.message
                                     || (payload?.data ? JSON.stringify(payload.data) : `HTTP ${r.status}`);
                                 console.error('TRT action failed', id, detail, payload);
-                                this.log(`<span class="trt-error-text">${mode.actionVerb} failed: ${escapeHtml(detail)}</span>`);
+                                this.log(`${mode.actionVerb} failed: ${detail}`, { level: 'error' });
                                 this.skipQueueItem(id);
                                 failed += 1;
                                 completed = true;
@@ -1688,7 +1760,7 @@
 
                             console.error('TRT action network/timeout error', err);
                             if (attempts >= MAX_ACTION_ATTEMPTS) {
-                                this.log(`<span class="trt-error-text">${mode.actionVerb} skipped after network retries: ${escapeHtml(id)}</span>`);
+                                this.log(`${mode.actionVerb} skipped after network retries: ${id}`, { level: 'error' });
                                 this.skipQueueItem(id);
                                 failed += 1;
                                 completed = true;

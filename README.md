@@ -31,11 +31,10 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 - 🔑 **No credentials required:** Uses your existing logged-in X session. You never enter your password into the extension.  
 - 🔍 **Selective deletion:** Review tweets in a visual grid and choose exactly what to delete instead of removing everything blindly.  
 - 💬 **Replies, reposts & likes:** Switch between Tweets, Replies, Reposts, and Likes — delete replies, unrepost, or remove likes the same way.  
-- 📅 **Keep last N days:** One-click multi-select for everything older than 7 / 14 / 30 / 90 days (recent items stay kept).  
-- 🔁 **Auto-clean until period:** Keeps loading older pages and deleting/unliking until the keep-last boundary is reached (stop anytime).  
-- ✅ **Ack-checked mutations:** Deletes/unlikes only count after a real GraphQL success payload (not bare HTTP 200).  
-
-- ✅ **Ack-checked mutations:** Deletes/unlikes only count after a real GraphQL success payload (not bare HTTP 200).  
+- 📅 **Keep last N days:** One-click multi-select for everything older than 7 / 14 / 30 / 90 days (recent items stay kept). Missing/unknown dates are **kept** (fail-safe), not treated as old.  
+- 🔁 **Auto-clean until period:** Keeps loading older pages and deleting/unliking until the keep-last boundary is reached. Stop anytime (Stop / Close / mode switch aborts before the next mutation). Manual delete never silently escalates into auto-clean.  
+- ✅ **Ack-checked mutations:** Deletes/unlikes/unreposts only count after a real GraphQL success ack (2xx + expected payload key; HTTP 404 is never success).  
+- ❤️ **Likes time axis:** Keep-last prefers like time from timeline order (`sortIndex`) when available; cards label `Liked ·` vs `Tweet date ·` so the axis is honest.  
 - ⚡ **No API keys:** Works immediately by mirroring official web requests. No developer account or API access is required.
 - 🎯 **User-controlled:** Review each item individually before deletion, unlike blind bulk deletion tools.
 
@@ -76,8 +75,8 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 2. Click the extension icon to launch the sidebar.  
 3. Choose a content type: **Tweets**, **Replies**, **Reposts**, or **Likes**.  
 4. Click **Initialise Search** to fetch your recent activity.  
-5. Optionally tap **7 / 14 / 30 / 90 days** to select everything older than that window (the last N days stay unselected).  
-6. Review the list, adjust the selection if needed, then confirm delete/unlike.  
+5. Optionally tap **7 / 14 / 30 / 90 days** to select everything older than that window (the last N days stay unselected; unknown dates stay unselected).  
+6. Review the list, adjust the selection if needed, then confirm delete/unlike — or start **Auto-clean** for older pages (Stop anytime).  
 7. Use **Load More** to paginate further — an active retention filter re-applies to newly loaded items.  
 
 ---
@@ -132,7 +131,7 @@ The tool fetches tweets, replies, or likes using the same GraphQL API that X.com
 
 <br>
 
-Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id. Likes are removed with `UnfavoriteTweet` (success requires a GraphQL `unfavorite_tweet: "Done"` ack). On current X, likes are under [x.com/i/history/likes](https://x.com/i/history/likes). X may keep cached likes/reposts visible for a short time after removal.
+Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id (skipped if that source id is missing). Likes are removed with `UnfavoriteTweet` (success requires a GraphQL `unfavorite_tweet: "Done"` ack). Keep-last for likes prefers like time from timeline order when available; otherwise cards show tweet date. On current X, likes are under [x.com/i/history/likes](https://x.com/i/history/likes). X may keep cached likes/reposts visible for a short time after removal.
 
 </details>
 
@@ -403,66 +402,29 @@ parseResponse(obj) {
 
 <br>
 
-From the `TweetRemovalTool` constructor:
-```javascript
-// Application state
-this.state = { 
-    vault: new Map(),     // Retrieved tweets (ID to Data)
-    queue: new Set(),     // IDs selected for deletion
-    deleted: new Set(),   // IDs successfully deleted
-    isFetching: false     // Guard against concurrent fetch calls
-};
-```
+Core sets/maps on `TweetRemovalTool.state` (v1.6+):
+
+- `vault` — loaded items (ID → data)
+- `queue` — IDs selected for the next mutation batch
+- `excluded` — manually unchecked IDs (survives retention rebuilds)
+- `deleted` / `skipped` — successful acks vs hard skips (deleted IDs are not re-ingested)
+- `retainDays` — sticky keep-last window until cleared or search reset
+- Run token (`runId` + `AbortController`) — single active fetch/mutation generation per tab
 
 </details>
 
 <details>
-<summary><strong>6. Rate-Limited Deletion Engine</strong></summary>
+<summary><strong>6. Mutation engine (ack-checked, abortable)</strong></summary>
 
 <br>
 
-The `executeDeletion` method processes deletions sequentially:
-```javascript
-async executeDeletion() {
-    const target = this.auth.endpoints['DeleteTweet'];
-    if (!target) return this.log("<span class='trt-error-text'>Delete Endpoint Missing</span>");
-    
-    // Final user confirmation
-    if (!confirm(`Confirm: Delete ${this.state.queue.size} posts permanently?`)) return;
-    
-    for (let id of Array.from(this.state.queue)) {
-        this.log(`Executing deletion: ${id}...`);
-        try {
-            const r = await fetch(`https://x.com${target.endpoint}`, {
-                method: 'POST',
-                headers: { 
-                    "authorization": this.auth.bearer, 
-                    "x-csrf-token": this.auth.csrf, 
-                    "content-type": "application/json" 
-                },
-                body: JSON.stringify({ 
-                    variables: { tweet_id: id, dark_request: false }, 
-                    queryId: target.queryId 
-                })
-            });
-            
-            if (r.ok) {
-                this.state.deleted.add(id);
-                this.state.vault.delete(id);
-                this.state.queue.delete(id);
-                // Remove the card from UI immediately
-                document.getElementById(`card-${id}`)?.remove();
-                this.updateCounters();
-            }
-        } catch (e) {
-            console.error("Deletion Error:", e);
-        }
-        // Rate-limiting safety: 600ms delay between operations
-        await new Promise(res => setTimeout(res, 600));
-    }
-    this.log("Batch Complete");
-}
-```
+v1.6+ no longer treats bare `response.ok` as success. Manual delete and auto-clean share one `processQueue` path that:
+
+- Requires explicit confirm (manual selection only; auto-clean has its own multi-page confirm — no silent escalation).
+- Aborts on Stop / Close / mode change via a run token + `AbortController` before the next mutation.
+- Counts success only when HTTP is 2xx, GraphQL has no `errors`, and the op-specific ack key is present (`delete_tweet` / `unretweet` / `unfavorite_tweet: "Done"`). HTTP 404 is never success.
+- Skips `DeleteRetweet` when `sourceTweetId` is missing (never sends the wrapper id as `source_tweet_id`).
+- Uses `location.origin` (`https://x.com` or `https://twitter.com`) for API requests, with ~600ms spacing and rate-limit backoff.
 
 </details>
 
