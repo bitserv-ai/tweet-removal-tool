@@ -297,6 +297,7 @@
                 deleted: new Set(),   // IDs successfully actioned
                 cursor: null,         // Timeline pagination cursor
                 retainDays: null,     // Keep last N days; select older items
+                fetchSeq: 0,          // Invalidates in-flight fetches on mode switch
                 isFetching: false,    // Guard against concurrent fetch calls
                 isActing: false       // Guard against concurrent delete/unlike
             };
@@ -383,6 +384,8 @@
 
             // Button bindings
             this.get('trt-init-btn').onclick = () => {
+                this.state.fetchSeq++;
+                this.state.isFetching = false;
                 this.flushState();
                 this.fetchItems({ reset: true });
             };
@@ -484,6 +487,9 @@
                 this.syncModeUI();
                 return;
             }
+            // Invalidate any in-flight fetch so its response cannot pollute the new mode
+            this.state.fetchSeq++;
+            this.state.isFetching = false;
             this.state.mode = mode;
             this.syncModeUI();
 
@@ -540,7 +546,8 @@
         async fetchItems({ reset = false } = {}) {
             if (this.state.isFetching || !this.auth.bearer || !this.auth.uid) return;
 
-            const mode = this.getModeConfig();
+            const modeKey = this.state.mode;
+            const mode = MODES[modeKey];
             const target = this.auth.endpoints[mode.fetchOp];
             if (!target) {
                 return this.log(`<span class='trt-error-text'>${mode.fetchOp} Endpoint Missing</span>`);
@@ -552,6 +559,7 @@
                 return this.log("No more pages available");
             }
 
+            const requestId = ++this.state.fetchSeq;
             this.state.isFetching = true;
             this.log(`Scanning ${mode.label} for @${this.auth.handle}...`);
 
@@ -569,17 +577,21 @@
                     },
                     credentials: "include"
                 });
+                // Mode switch / newer fetch abandoned this request
+                if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const data = await r.json();
+                if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
                 const before = this.state.vault.size;
-                this.parseResponse(data);
+                this.parseResponse(data, modeKey);
                 const added = this.state.vault.size - before;
                 this.log(added > 0 ? `Scan Complete (+${added})` : "Scan Complete (no new items)");
             } catch (e) { 
+                if (requestId !== this.state.fetchSeq) return;
                 console.error("TRT Fetch Error:", e);
                 this.log("<span class='trt-error-text'>Fetch Failed</span>"); 
             } finally { 
-                this.state.isFetching = false; 
+                if (requestId === this.state.fetchSeq) this.state.isFetching = false; 
             }
         }
 
@@ -601,11 +613,65 @@
         }
 
         /**
+         * Locate a tweet payload on common X timeline entry shapes, including
+         * profile-conversation modules (item.itemContent) used by Replies.
+         */
+        extractRawTweetResult(o) {
+            if (!o || typeof o !== 'object') return null;
+            return o.content?.itemContent?.tweet_results?.result
+                || o.item?.itemContent?.tweet_results?.result
+                || o.itemContent?.tweet_results?.result
+                || null;
+        }
+
+        ingestTweetResult(raw, modeKey) {
+            const mode = MODES[modeKey] || this.getModeConfig();
+            const result = this.unwrapTweetResult(raw);
+            if (!result) return false;
+
+            const tweetData = result.legacy || result;
+            const userId = tweetData.user_id_str || result.core?.user_results?.result?.rest_id;
+            const tweetId = result.rest_id || tweetData.id_str;
+            const fullText = tweetData.full_text || tweetData.text || '';
+            const isReply = !!(tweetData.in_reply_to_status_id_str || tweetData.in_reply_to_user_id_str);
+            // Self-thread continuations reply to the same account; keep them under Tweets
+            const isSelfReply = isReply && tweetData.in_reply_to_user_id_str === this.auth.uid;
+            const isExternalReply = isReply && !isSelfReply;
+            const author = this.extractAuthorHandle(result, tweetData);
+
+            if (!tweetId || !fullText) return false;
+
+            let accept = false;
+            if (mode.key === 'tweets') {
+                // Posts tab: originals + own self-thread replies (not replies to others)
+                accept = userId === this.auth.uid && !isExternalReply;
+            } else if (mode.key === 'replies') {
+                // Replies tab: only replies directed at other accounts
+                accept = userId === this.auth.uid && isExternalReply;
+            } else if (mode.key === 'likes') {
+                accept = true;
+            }
+
+            if (!accept) return false;
+
+            this.state.vault.set(tweetId, {
+                id: tweetId,
+                text: fullText,
+                date: tweetData.created_at,
+                timestamp: tweetData.created_at ? new Date(tweetData.created_at).getTime() : 0,
+                kind: mode.key === 'likes' ? 'like' : (isExternalReply ? 'reply' : 'tweet'),
+                author: author,
+                replyTo: tweetData.in_reply_to_screen_name || null
+            });
+            return true;
+        }
+
+        /**
          * Deeply walks the nested GraphQL response object to find tweet results.
          * GraphQL responses for timelines are deeply nested and vary in structure.
+         * modeKey must match the request that produced `obj` (not the live UI mode).
          */
-        parseResponse(obj) {
-            const mode = this.getModeConfig();
+        parseResponse(obj, modeKey = this.state.mode) {
             let nextCursor = null;
 
             const walker = (o) => {
@@ -618,48 +684,14 @@
                     nextCursor = o.value;
                 }
 
-                // Identification logic for a tweet entry
-                if (o.entryId && o.content?.itemContent?.tweet_results?.result) {
-                    const raw = o.content.itemContent.tweet_results.result;
-                    const result = this.unwrapTweetResult(raw);
-                    if (!result) return;
-
-                    const tweetData = result.legacy || result;
-                    const userId = tweetData.user_id_str || result.core?.user_results?.result?.rest_id;
-                    const tweetId = result.rest_id || tweetData.id_str;
-                    const fullText = tweetData.full_text || tweetData.text || '';
-                    const isReply = !!(tweetData.in_reply_to_status_id_str || tweetData.in_reply_to_user_id_str);
-                    const author = this.extractAuthorHandle(result, tweetData);
-
-                    if (!tweetId || !fullText) return;
-
-                    let accept = false;
-                    if (mode.key === 'tweets') {
-                        // Profile posts tab: owned items that are not replies
-                        accept = userId === this.auth.uid && !isReply;
-                    } else if (mode.key === 'replies') {
-                        // Replies tab mixes thread context; keep only own replies
-                        accept = userId === this.auth.uid && isReply;
-                    } else if (mode.key === 'likes') {
-                        // Liked tweets belong to other accounts
-                        accept = true;
-                    }
-
-                    if (accept) {
-                        this.state.vault.set(tweetId, {
-                            id: tweetId,
-                            text: fullText,
-                            date: tweetData.created_at,
-                            timestamp: tweetData.created_at ? new Date(tweetData.created_at).getTime() : 0,
-                            kind: mode.key === 'likes' ? 'like' : (isReply ? 'reply' : 'tweet'),
-                            author: author,
-                            replyTo: tweetData.in_reply_to_screen_name || null
-                        });
-                    }
+                const raw = this.extractRawTweetResult(o);
+                if (raw) {
+                    this.ingestTweetResult(raw, modeKey);
+                    // Stop descending into this tweet leaf to avoid duplicate walks
                     return;
                 }
 
-                // Recurse into all keys
+                // Recurse into all keys (covers conversation module `items` arrays)
                 Object.keys(o).forEach(k => walker(o[k]));
             };
             
@@ -809,40 +841,52 @@
             this.updateCounters();
             
             for (let id of Array.from(this.state.queue)) {
-                this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`);
-                try {
-                    const r = await fetch(`https://x.com${target.endpoint}`, {
-                        method: 'POST',
-                        headers: { 
-                            "authorization": this.auth.bearer, 
-                            "x-csrf-token": this.auth.csrf, 
-                            "content-type": "application/json",
-                            "x-twitter-active-user": "yes",
-                            "x-twitter-auth-type": "OAuth2Session"
-                        },
-                        credentials: "include",
-                        body: JSON.stringify({ 
-                            variables: { tweet_id: id, dark_request: false }, 
-                            queryId: target.queryId 
-                        })
-                    });
-                    
-                    if (r.ok || r.status === 404) {
-                        this.state.deleted.add(id);
-                        this.state.vault.delete(id);
-                        this.state.queue.delete(id);
-                        // Remove the card from UI immediately
-                        document.getElementById(`card-${id}`)?.remove();
-                        this.updateCounters();
-                    } else if (r.status === 429) {
-                        this.log("<span class='trt-error-text'>Rate limited — waiting 60s...</span>");
-                        await new Promise(res => setTimeout(res, 60000));
-                        continue;
-                    } else {
-                        console.error(`Action failed for ${id}: HTTP ${r.status}`);
+                let completed = false;
+                let attempts = 0;
+
+                while (!completed) {
+                    attempts += 1;
+                    this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`);
+                    try {
+                        const r = await fetch(`https://x.com${target.endpoint}`, {
+                            method: 'POST',
+                            headers: { 
+                                "authorization": this.auth.bearer, 
+                                "x-csrf-token": this.auth.csrf, 
+                                "content-type": "application/json",
+                                "x-twitter-active-user": "yes",
+                                "x-twitter-auth-type": "OAuth2Session"
+                            },
+                            credentials: "include",
+                            body: JSON.stringify({ 
+                                variables: { tweet_id: id, dark_request: false }, 
+                                queryId: target.queryId 
+                            })
+                        });
+                        
+                        if (r.ok || r.status === 404) {
+                            this.state.deleted.add(id);
+                            this.state.vault.delete(id);
+                            this.state.queue.delete(id);
+                            document.getElementById(`card-${id}`)?.remove();
+                            this.updateCounters();
+                            completed = true;
+                        } else if (r.status === 429) {
+                            // Retry the same id after cooldown (do not skip)
+                            this.log("<span class='trt-error-text'>Rate limited — waiting 60s, then retrying...</span>");
+                            await new Promise(res => setTimeout(res, 60000));
+                            if (attempts >= 5) {
+                                console.error(`Giving up on ${id} after repeated rate limits`);
+                                completed = true;
+                            }
+                        } else {
+                            console.error(`Action failed for ${id}: HTTP ${r.status}`);
+                            completed = true;
+                        }
+                    } catch (e) {
+                        console.error("Action Error:", e);
+                        completed = true;
                     }
-                } catch (e) {
-                    console.error("Action Error:", e);
                 }
                 // Rate-limiting safety: 600ms delay between operations
                 await new Promise(res => setTimeout(res, 600));
