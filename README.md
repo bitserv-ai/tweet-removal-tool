@@ -31,6 +31,7 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 - 🔑 **No credentials required:** Uses your existing logged-in X session. You never enter your password into the extension.  
 - 🔍 **Selective deletion:** Review tweets in a visual grid and choose exactly what to delete instead of removing everything blindly.  
 - 💬 **Replies & likes:** Switch between Tweets, Replies, and Likes — delete your replies or remove likes the same way.  
+- 📅 **Keep last N days:** One-click multi-select for everything older than 7 / 14 / 30 / 90 days (recent items stay kept).  
 - ⚡ **No API keys:** Works immediately by mirroring official web requests. No developer account or API access is required.
 - 🎯 **User-controlled:** Review each item individually before deletion, unlike blind bulk deletion tools.
 
@@ -71,8 +72,9 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 2. Click the extension icon to launch the sidebar.  
 3. Choose a content type: **Tweets**, **Replies**, or **Likes**.  
 4. Click **Initialise Search** to fetch your recent activity.  
-5. Review the list, select the items you wish to delete/unlike, and confirm.  
-6. Use **Load More** to paginate further through the selected timeline.  
+5. Optionally tap **7 / 14 / 30 / 90 days** to select everything older than that window (the last N days stay unselected).  
+6. Review the list, adjust the selection if needed, then confirm delete/unlike.  
+7. Use **Load More** to paginate further — an active retention filter re-applies to newly loaded items.  
 
 ---
 

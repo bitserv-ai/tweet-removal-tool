@@ -1,5 +1,5 @@
 /**
- * TweetRemovalTool — v1.1
+ * TweetRemovalTool — v1.2
  *
  * A user-assisted, browser-based utility for reviewing and managing
  * posts, replies, and likes from the currently authenticated Twitter/X account.
@@ -91,6 +91,12 @@
         .trt-mode-btn { flex: 1; padding: 10px 8px; border-radius: 8px; border: 1px solid #536471; background: transparent; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; transition: 0.2s; }
         .trt-mode-btn:hover { border-color: #1d9bf0; color: #1d9bf0; }
         .trt-mode-btn.active { background: #1d9bf0; border-color: #1d9bf0; color: #fff; }
+        .trt-retain-hint { font-size: 11px; color: #71767b; margin: -4px 0 8px; line-height: 1.4; }
+        .trt-retain-row { display: flex; gap: 6px; }
+        .trt-retain-btn { flex: 1; padding: 8px 4px; border-radius: 8px; border: 1px solid #536471; background: transparent; color: #fff; font-size: 11px; font-weight: 700; cursor: pointer; transition: 0.2s; }
+        .trt-retain-btn:hover { border-color: #f4212e; color: #f4212e; }
+        .trt-retain-btn.active { background: #f4212e; border-color: #f4212e; color: #fff; }
+        .trt-card.trt-kept { opacity: 0.55; }
         .trt-btn { width: 100%; padding: 12px; border: none; border-radius: 99px; font-weight: 700; font-size: 13px; cursor: pointer; transition: 0.2s; display: flex; align-items: center; justify-content: center; gap: 6px; }
         .trt-btn-blue { background: #1d9bf0; color: #fff; }
         .trt-btn-red { background: #f4212e; color: #fff; }
@@ -160,6 +166,16 @@
                         <div class="trt-stat-card"><span class="trt-stat-val" id="trt-current-count">0</span><span class="trt-stat-lbl">Found</span></div>
                         <div class="trt-stat-card"><span class="trt-stat-val" id="trt-count">0</span><span class="trt-stat-lbl">Selected</span></div>
                         <div class="trt-stat-card"><span class="trt-stat-val" id="trt-deleted-count">0</span><span class="trt-stat-lbl" id="trt-deleted-lbl">Deleted</span></div>
+                    </div>
+                    <div class="trt-input-group" style="margin:8px 0 12px;">
+                        <span class="trt-label">Select older than last</span>
+                        <div class="trt-retain-hint">Keeps the last N days; selects everything older for deletion / unlike.</div>
+                        <div class="trt-retain-row" id="trt-retain-row">
+                            <button type="button" class="trt-retain-btn" data-days="7">7 days</button>
+                            <button type="button" class="trt-retain-btn" data-days="14">14 days</button>
+                            <button type="button" class="trt-retain-btn" data-days="30">30 days</button>
+                            <button type="button" class="trt-retain-btn" data-days="90">90 days</button>
+                        </div>
                     </div>
                     <div style="display:flex; gap:6px; margin-top:8px; justify-content:center;">
                         <button class="trt-btn trt-btn-outline" id="trt-select-all-btn">Select All</button>
@@ -280,6 +296,7 @@
                 queue: new Set(),     // IDs selected for action
                 deleted: new Set(),   // IDs successfully actioned
                 cursor: null,         // Timeline pagination cursor
+                retainDays: null,     // Keep last N days; select older items
                 isFetching: false,    // Guard against concurrent fetch calls
                 isActing: false       // Guard against concurrent delete/unlike
             };
@@ -348,9 +365,11 @@
             this.state.queue.clear();
             this.state.deleted.clear();
             this.state.cursor = null;
+            this.state.retainDays = null;
             if (!keepMode) this.state.mode = 'tweets';
             const itemsList = this.get('trt-list-items');
             if (itemsList) itemsList.innerHTML = '';
+            this.syncRetainUI();
         }
 
         /**
@@ -378,6 +397,85 @@
 
             panel.querySelectorAll('.trt-mode-btn').forEach(btn => {
                 btn.onclick = () => this.setMode(btn.dataset.mode);
+            });
+
+            panel.querySelectorAll('.trt-retain-btn').forEach(btn => {
+                btn.onclick = () => this.selectOlderThan(Number(btn.dataset.days));
+            });
+        }
+
+        /**
+         * Cutoff timestamp: items older than (now - days) are selected.
+         * Recent items within the retention window stay unselected.
+         */
+        getRetentionCutoff(days = this.state.retainDays) {
+            if (!days) return null;
+            return Date.now() - (days * 24 * 60 * 60 * 1000);
+        }
+
+        isOlderThanRetention(item, cutoff = this.getRetentionCutoff()) {
+            if (cutoff == null) return false;
+            if (!item.timestamp) return true; // undated → treat as eligible
+            return item.timestamp < cutoff;
+        }
+
+        syncRetainUI() {
+            document.querySelectorAll('.trt-retain-btn').forEach(btn => {
+                btn.classList.toggle('active', Number(btn.dataset.days) === this.state.retainDays);
+            });
+        }
+
+        /**
+         * Multi-select: keep the last N days, select everything older.
+         * Clicking the same period again clears the retention selection.
+         */
+        selectOlderThan(days) {
+            if (!Number.isFinite(days) || days <= 0) return;
+
+            if (this.state.retainDays === days) {
+                this.state.retainDays = null;
+                this.state.queue.clear();
+                this.applySelectionToUI();
+                this.syncRetainUI();
+                this.updateCounters();
+                this.log("Retention selection cleared");
+                return;
+            }
+
+            this.state.retainDays = days;
+            this.applyRetentionSelection();
+            this.syncRetainUI();
+            this.updateCounters();
+            const selected = this.state.queue.size;
+            const kept = this.state.vault.size - selected;
+            this.log(`Selected ${selected} older than ${days}d · keeping ${kept}`);
+        }
+
+        applyRetentionSelection() {
+            const cutoff = this.getRetentionCutoff();
+            this.state.queue.clear();
+            if (cutoff == null) return;
+
+            for (const item of this.state.vault.values()) {
+                if (this.isOlderThanRetention(item, cutoff)) {
+                    this.state.queue.add(item.id);
+                }
+            }
+            this.applySelectionToUI();
+        }
+
+        applySelectionToUI() {
+            const cutoff = this.getRetentionCutoff();
+            document.querySelectorAll('.trt-checkbox').forEach(cb => {
+                const id = cb.dataset.tid;
+                const checked = this.state.queue.has(id);
+                cb.checked = checked;
+                const card = document.getElementById(`card-${id}`);
+                if (card) {
+                    const item = this.state.vault.get(id);
+                    const kept = cutoff != null && item && !this.isOlderThanRetention(item, cutoff);
+                    card.classList.toggle('trt-kept', !!kept);
+                }
             });
         }
 
@@ -625,11 +723,26 @@
                 cb.onchange = (e) => {
                     const id = e.target.dataset.tid;
                     e.target.checked ? this.state.queue.add(id) : this.state.queue.delete(id);
+                    // Manual edits leave the retention preset, but drop its highlight
+                    if (this.state.retainDays != null) {
+                        this.state.retainDays = null;
+                        this.syncRetainUI();
+                        document.querySelectorAll('.trt-card').forEach(card => card.classList.remove('trt-kept'));
+                    }
                     this.updateCounters();
                 };
             });
+
+            // Re-apply active retention filter after Load More / re-render
+            if (this.state.retainDays != null) {
+                this.applyRetentionSelection();
+            } else {
+                this.applySelectionToUI();
+            }
+
             this.updateCounters();
             this.syncModeUI();
+            this.syncRetainUI();
         }
 
         /**
@@ -664,6 +777,8 @@
          * Selects or deselects all currently visible items.
          */
         toggleSelectAll() {
+            this.state.retainDays = null;
+            this.syncRetainUI();
             const cbs = document.querySelectorAll('.trt-checkbox');
             const allChecked = Array.from(cbs).every(c => c.checked);
             cbs.forEach(c => {
@@ -671,6 +786,7 @@
                 const id = c.dataset.tid;
                 !allChecked ? this.state.queue.add(id) : this.state.queue.delete(id);
             });
+            document.querySelectorAll('.trt-card').forEach(card => card.classList.remove('trt-kept'));
             this.updateCounters();
         }
 
