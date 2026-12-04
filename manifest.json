@@ -1,7 +1,7 @@
 {
     "manifest_version": 3,
     "name": "Advanced Tweet Removal Tool",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "description": "Review and remove your X tweets, replies, reposts, and likes locally in the browser.",
     "permissions": [
         "activeTab",
