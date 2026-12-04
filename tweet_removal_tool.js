@@ -1,5 +1,5 @@
 /**
- * TweetRemovalTool — v1.4
+ * TweetRemovalTool — v1.5
  *
  * A user-assisted, browser-based utility for reviewing and managing
  * posts, replies, reposts, and likes from the currently authenticated Twitter/X account.
@@ -34,7 +34,7 @@
     // Prevent multiple instances of the sidebar from being added
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '1.4';
+    const VERSION = '1.5';
 
     const MODES = {
         tweets: {
@@ -81,7 +81,9 @@
         UserRepliesTimeline: { queryId: 'fpl-c0_APDI3nZ1CeeBMbg' },
         UserTweetsAndReplies: { queryId: 'FmuxExUC21Xn_C2NwtX5sQ' },
         UserRepostsTimeline: { queryId: 'bWzOK-jDN4SYVcF6AQ22Qw' },
-        DeleteRetweet: { queryId: 'ZyZigVsNiFO6v1dEks1eWg' }
+        Likes: { queryId: 'ZjyvI1V9gajq5eclHCObzA' },
+        DeleteRetweet: { queryId: 'ZyZigVsNiFO6v1dEks1eWg' },
+        UnfavoriteTweet: { queryId: 'ZYKSe-w7KEslx3JhSIk5LA' }
     };
 
     const REQUIRED_OPS = ['UserTweets', 'Likes', 'DeleteTweet', 'UnfavoriteTweet', 'DeleteRetweet'];
@@ -824,6 +826,16 @@
             });
             const deletedLbl = this.get('trt-deleted-lbl');
             if (deletedLbl) deletedLbl.innerText = mode.actionPast;
+            // Soft hint: likes moved into the History hub on x.com
+            const retainHint = document.querySelector('.trt-retain-hint');
+            if (retainHint && !this.state.isAutoRunning) {
+                retainHint.dataset.base = retainHint.dataset.base || retainHint.textContent;
+                if (mode.key === 'likes') {
+                    retainHint.textContent = 'Likes live at x.com/i/history/likes. Keep-last N days stays locked until auto-clean finishes.';
+                } else {
+                    retainHint.textContent = retainHint.dataset.base;
+                }
+            }
             this.updateCounters();
         }
 
@@ -840,15 +852,20 @@
                 userId: this.auth.uid,
                 count: 40,
                 includePromotedContent: false,
-                withVoice: true,
-                withV2Timeline: true
+                withVoice: true
             };
 
             if (this.state.mode === 'tweets') {
                 variables.includePromotedContent = true;
                 variables.withQuickPromoteEligibilityTweetFields = true;
+                variables.withV2Timeline = true;
             } else if (this.state.mode === 'replies' || this.state.mode === 'reposts') {
                 variables.withCommunity = true;
+                variables.withV2Timeline = true;
+            } else if (this.state.mode === 'likes') {
+                // Matches current Likes / history-likes GraphQL shape
+                variables.withClientEventToken = false;
+                variables.withBirdwatchNotes = false;
             }
 
             if (includeCursor && this.state.cursor) {
@@ -856,6 +873,51 @@
             }
 
             return variables;
+        }
+
+        buildActionVariables(mode, id, item) {
+            if (mode.actionOp === 'DeleteRetweet') {
+                return {
+                    source_tweet_id: item?.sourceTweetId || id,
+                    dark_request: false
+                };
+            }
+            if (mode.actionOp === 'UnfavoriteTweet') {
+                // Unlike only accepts tweet_id — dark_request can cause silent no-ops
+                return { tweet_id: id };
+            }
+            return { tweet_id: id, dark_request: false };
+        }
+
+        /**
+         * Require a real GraphQL ack. HTTP 200 alone is not enough (and 404 is
+         * often a stale queryId, not "already gone", for UnfavoriteTweet).
+         */
+        isActionSuccess(mode, status, payload) {
+            if (status === 404 && mode.actionOp === 'DeleteTweet') return true;
+
+            const data = payload?.data;
+            if (!data) return false;
+
+            if (mode.actionOp === 'UnfavoriteTweet') {
+                // "Done" on success; some clients also treat already-unliked as ok
+                const ack = data.unfavorite_tweet;
+                if (ack === 'Done' || ack === true) return true;
+                const errCode = payload?.errors?.[0]?.code;
+                return errCode === 144; // already not liked
+            }
+            if (mode.actionOp === 'DeleteRetweet') {
+                return !!(data.unretweet);
+            }
+            if (mode.actionOp === 'DeleteTweet') {
+                return !!(data.delete_tweet || data.tweet_delete);
+            }
+            return false;
+        }
+
+        refreshCsrf() {
+            const next = document.cookie.match(/ct0=([^;]+)/)?.[1];
+            if (next) this.auth.csrf = next;
         }
 
         resolveFetchTargets(mode) {
@@ -868,12 +930,14 @@
         }
 
         buildAuthHeaders({ contentType = false } = {}) {
+            this.refreshCsrf();
             const headers = {
                 "authorization": this.auth.bearer,
                 "x-csrf-token": this.auth.csrf,
                 "x-twitter-active-user": "yes",
                 "x-twitter-auth-type": "OAuth2Session",
-                "x-twitter-client-language": "en"
+                "x-twitter-client-language": "en",
+                "referer": location.href || "https://x.com/i/history/likes"
             };
             if (contentType) headers["content-type"] = "application/json";
             return headers;
@@ -1369,19 +1433,13 @@
                 if (this.state.stopAuto) break;
 
                 const item = this.state.vault.get(id);
-                let variables;
-                if (mode.actionOp === 'DeleteRetweet') {
-                    const sourceId = item?.sourceTweetId || id;
-                    if (!sourceId) {
-                        console.error(`Skipping repost ${id}: missing source_tweet_id`);
-                        this.state.skipped.add(id);
-                        this.state.queue.delete(id);
-                        continue;
-                    }
-                    variables = { source_tweet_id: sourceId, dark_request: false };
-                } else {
-                    variables = { tweet_id: id, dark_request: false };
+                if (mode.actionOp === 'DeleteRetweet' && !(item?.sourceTweetId || id)) {
+                    console.error(`Skipping repost ${id}: missing source_tweet_id`);
+                    this.state.skipped.add(id);
+                    this.state.queue.delete(id);
+                    continue;
                 }
+                const variables = this.buildActionVariables(mode, id, item);
 
                 let completed = false;
                 let attempts = 0;
@@ -1400,7 +1458,10 @@
                             })
                         });
 
-                        if (r.ok || r.status === 404) {
+                        let payload = null;
+                        try { payload = await r.json(); } catch (_) { payload = null; }
+
+                        if (this.isActionSuccess(mode, r.status, payload)) {
                             this.state.deleted.add(id);
                             this.state.vault.delete(id);
                             this.state.queue.delete(id);
@@ -1413,13 +1474,15 @@
                             await new Promise(res => setTimeout(res, 60000));
                             if (attempts >= 5) {
                                 console.error(`Giving up on ${id} after repeated rate limits`);
-                                // Permanent give-up — do not re-queue in auto-clean
                                 this.state.skipped.add(id);
                                 this.state.queue.delete(id);
                                 completed = true;
                             }
                         } else {
-                            console.error(`Action failed for ${id}: HTTP ${r.status}`);
+                            const detail = payload?.errors?.[0]?.message
+                                || (payload?.data ? JSON.stringify(payload.data) : `HTTP ${r.status}`);
+                            console.error(`Action failed for ${id}:`, detail, payload);
+                            this.log(`<span class='trt-error-text'>${mode.actionVerb} failed: ${detail}</span>`);
                             this.state.skipped.add(id);
                             this.state.queue.delete(id);
                             completed = true;

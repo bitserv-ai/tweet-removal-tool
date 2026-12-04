@@ -129,7 +129,7 @@ The tool fetches tweets, replies, or likes using the same GraphQL API that X.com
 
 <br>
 
-Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id. Likes are removed with `UnfavoriteTweet`. X may keep cached likes/reposts visible for a short time after removal.
+Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id. Likes are removed with `UnfavoriteTweet` (success requires a GraphQL `unfavorite_tweet: "Done"` ack). On current X, likes are under [x.com/i/history/likes](https://x.com/i/history/likes). X may keep cached likes/reposts visible for a short time after removal.
 
 </details>
 
