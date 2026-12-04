@@ -1,5 +1,5 @@
 /**
- * Injects Tweet Removal Tool into the active x.com / twitter.com tab
+ * Injects Advanced Tweet Removal Tool into the active x.com / twitter.com tab
  * when the extension action is clicked. No page code is patched —
  * the sidebar is appended as its own DOM tree.
  */

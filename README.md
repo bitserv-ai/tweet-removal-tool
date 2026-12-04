@@ -1,21 +1,24 @@
-# 🐦 Tweet Removal Tool
+# 🐦 Advanced Tweet Removal Tool
 
 <p align="center">
-  <strong>Delete your tweets for free, privately, locally, and on your terms.</strong>
+  <strong>Delete tweets, replies, reposts, and likes for free, privately, locally, and on your terms.</strong>
 </p>
 
-A modern, **local-first Chrome extension** for reviewing and selectively deleting tweets from your X (formerly Twitter) account. There are **no external servers, no subscriptions, and no data collection**. Every action runs directly inside your browser.
+**Advanced Tweet Removal Tool** is a modern, **local-first Chrome extension** for reviewing and selectively removing your X (formerly Twitter) activity: tweets, replies, reposts, and likes. There are **no external servers, no subscriptions, and no data collection**. Every action runs directly inside your browser.
 
-> **Disclaimer:** This project is not affiliated with, endorsed by, or supported by Twitter/X. It operates locally within your browser and mirrors official web requests to assist with manual tweet management.
+**Current version: `1.6.4`** (see `manifest.json`)
+
+> **Fork notice:** This project is a fork of [iteratequickly/Tweet-Removal-Tool](https://github.com/iteratequickly/Tweet-Removal-Tool). It extends the original with replies, reposts, likes, keep-last-N-days retention, auto-clean, and a hardened mutation/abort model.
+
+> **Disclaimer:** This project is not affiliated with, endorsed by, or supported by Twitter/X. It operates locally within your browser and mirrors official web requests to assist with manual activity management.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/iteratequickly/Tweet-Removal-Tool/total.svg?label=Downloads)](https://github.com/iteratequickly/Tweet-Removal-Tool/releases)
-[![GitHub Release](https://img.shields.io/github/v/release/iteratequickly/Tweet-Removal-Tool)](https://github.com/iteratequickly/Tweet-Removal-Tool/releases)
+[![Version](https://img.shields.io/badge/Version-1.6.4-1d9bf0)](manifest.json)
 [![Chrome Version](https://img.shields.io/badge/Chrome-88%2B-blue)](https://www.google.com/chrome/)
 [![Platform Support](https://img.shields.io/badge/Platforms-Chrome%2C%20Edge%2C%20Brave%2C%20Opera%2C%20Vivaldi-green)](https://www.google.com/chrome/)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/iteratequickly/Tweet-Removal-Tool/refs/heads/main/assets/banner.png" alt="Tweet Removal Tool Preview" width="800">
+  <img src="assets/banner.png" alt="Advanced Tweet Removal Tool Preview" width="800">
 </p>
 
 ---
@@ -58,10 +61,9 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 
 ### Installation
 
-1. **Download the latest release:**
-   - Visit the [Release Page](https://github.com/iteratequickly/Tweet-Removal-Tool/releases/tag/v1.0)
-   - Download the `Tweet-Removal-Tool-v1.0.zip` file
-   - Extract the ZIP file to a permanent location (do not delete this folder!)
+1. **Get the extension (v1.6.4):**
+   - Clone this repository, or use **Code → Download ZIP** on GitHub for the branch you want
+   - Extract/keep the folder in a permanent location (do not delete it after loading!)
 
 2. **Load into Chrome:**
    - Open Chrome and navigate to `chrome://extensions/`
@@ -189,11 +191,10 @@ Yes, the tool works with any account type as long as you are logged in. Tweets a
 flowchart TD
     Start([Browser Extension Loads]) --> IIFE{Sidebar Already<br/>Exists?}
     IIFE -->|Yes| Stop([Abort: Prevent Duplicate])
-    IIFE -->|No| Init[Initialise TweetRemovalTool]
+    IIFE -->|No| Init[Initialise AdvancedTweetRemovalTool]
     
     Init --> Identity[Identity Resolution]
     Identity --> ID1[Cookie: twid to UID]
-    Identity --> ID2[Redux: __INITIAL_STATE__ to Handle]
     Identity --> ID3[DOM: Profile Link to Handle]
     
     Init --> Discovery[GraphQL Discovery]
@@ -209,12 +210,14 @@ flowchart TD
     Ready --> Fetch[User: Initialise Search]
     Fetch --> Mode{Content Mode}
     Mode -->|Tweets| API1[GET UserTweets]
-    Mode -->|Replies| API2[GET UserTweetsAndReplies]
+    Mode -->|Replies| API2[GET UserRepliesTimeline / UserTweetsAndReplies]
+    Mode -->|Reposts| API2b[GET UserRepostsTimeline / UserTweets]
     Mode -->|Likes| API3[GET Likes]
     API1 --> Parse[Recursive JSON Walker]
     API2 --> Parse
+    API2b --> Parse
     API3 --> Parse
-    Parse --> Filter{Mode Filter<br/>Tweets / Replies / Likes}
+    Parse --> Filter{Mode Filter<br/>Tweets / Replies / Reposts / Likes}
     Filter -->|No| Skip[Skip Entry]
     Filter -->|Yes| Store[(Add to Vault Map)]
     Store --> Render[Render Item Cards]
@@ -228,8 +231,10 @@ flowchart TD
     Confirm -->|Yes| Loop[Sequential Processing]
     Loop --> Action{Mode}
     Action -->|Tweets/Replies| API4[POST DeleteTweet]
+    Action -->|Reposts| API4b[POST DeleteRetweet]
     Action -->|Likes| API5[POST UnfavoriteTweet]
     API4 --> Wait[600ms Rate Limit Delay]
+    API4b --> Wait
     API5 --> Wait
     Wait --> Update[Update UI & State]
     Update --> Next{More Items?}

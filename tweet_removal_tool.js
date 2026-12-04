@@ -1,5 +1,5 @@
 /**
- * TweetRemovalTool — v1.6.4
+ * Advanced Tweet Removal Tool — v1.6.4
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -527,7 +527,7 @@
     <div class="trt-header">
         <div class="trt-title-row">
             <div class="trt-title-wrap">
-                <div class="trt-title">Tweet Removal Tool</div>
+                <div class="trt-title">Advanced Tweet Removal Tool</div>
                 <span class="trt-version">v${VERSION}</span>
             </div>
             <button class="trt-close" id="trt-close-btn" type="button" aria-label="Close">&times;</button>
