@@ -388,7 +388,9 @@
                 isFetching: false,    // Guard against concurrent fetch calls
                 isActing: false,      // Guard against concurrent delete/unlike
                 isAutoRunning: false, // Continuous load+delete until retention boundary
-                stopAuto: false
+                stopAuto: false,
+                skipped: new Set(),   // Permanent action failures — never re-queue
+                activeFetchOp: null   // Which GraphQL op produced the latest page
             };
         }
 
@@ -455,16 +457,21 @@
          * Clears all local data and UI items.
          */
         flushState({ keepMode = true, keepRetain = false } = {}) {
+            // Abort any in-flight auto/prefetch first, then re-arm stopAuto=false
+            // so a subsequent fillUntil / fetch is not permanently blocked.
+            this.state.stopAuto = true;
+            this.state.isAutoRunning = false;
             this.state.vault.clear();
             this.state.queue.clear();
             this.state.deleted.clear();
+            this.state.skipped.clear();
             this.state.cursor = null;
+            this.state.activeFetchOp = null;
             if (!keepRetain) this.state.retainDays = null;
-            this.state.stopAuto = true;
-            this.state.isAutoRunning = false;
             if (!keepMode) this.state.mode = 'tweets';
             const itemsList = this.get('trt-list-items');
             if (itemsList) itemsList.innerHTML = '';
+            this.state.stopAuto = false;
             this.syncRetainUI();
             this.syncAutoUI();
         }
@@ -483,6 +490,7 @@
                 this.state.fetchSeq++;
                 this.state.isFetching = false;
                 this.flushState();
+                this.state.stopAuto = false;
                 this.fetchItems({ reset: true });
             };
             this.get('trt-load-more').onclick = () => this.fetchItems({ reset: false });
@@ -624,6 +632,7 @@
         async fillUntilOlderThanRetention() {
             if (this.state.retainDays == null || this.state.isAutoRunning || this.state.isFetching) return;
 
+            this.state.stopAuto = false;
             const cutoff = this.getRetentionCutoff();
             let idle = 0;
             let pages = 0;
@@ -635,15 +644,21 @@
                 // Still entirely inside the keep window → need older pages
                 if (oldest != null && oldest < cutoff) break;
 
-                const before = this.state.vault.size;
+                const beforeSize = this.state.vault.size;
+                const beforeCursor = this.state.cursor;
                 const result = await this.fetchItems({ reset: false });
                 pages += 1;
-                if (!result?.ok) break;
-                if (this.state.vault.size === before) {
+                if (!result?.ok) {
                     idle += 1;
                     if (idle >= 3) break;
-                } else {
+                    continue;
+                }
+                // Filtered-empty pages still advance the cursor — keep going
+                if (this.state.vault.size > beforeSize || (this.state.cursor && this.state.cursor !== beforeCursor)) {
                     idle = 0;
+                } else {
+                    idle += 1;
+                    if (idle >= 3 || !this.state.cursor) break;
                 }
                 this.applyRetentionSelection();
                 this.updateCounters();
@@ -700,7 +715,8 @@
                         break;
                     }
 
-                    const before = this.state.vault.size;
+                    const beforeSize = this.state.vault.size;
+                    const beforeCursor = this.state.cursor;
                     this.log(`Auto-clean: loading older page… (${pages + 1})`);
                     const result = await this.fetchItems({ reset: false });
                     pages += 1;
@@ -715,14 +731,18 @@
                         continue;
                     }
 
-                    if (this.state.vault.size === before) {
+                    // Filtered-empty pages (e.g. replies timeline) still move the cursor
+                    if (this.state.vault.size > beforeSize || (this.state.cursor && this.state.cursor !== beforeCursor)) {
+                        idle = 0;
+                    } else if (!this.state.cursor) {
+                        this.log(`Auto-clean complete — timeline end (kept last ${days}d)`);
+                        break;
+                    } else {
                         idle += 1;
                         if (idle >= 3) {
-                            this.log(`Auto-clean complete — no more new items (kept last ${days}d)`);
+                            this.log(`Auto-clean complete — no more progress (kept last ${days}d)`);
                             break;
                         }
-                    } else {
-                        idle = 0;
                     }
                 }
 
@@ -748,6 +768,7 @@
             if (cutoff == null) return;
 
             for (const item of this.state.vault.values()) {
+                if (this.state.skipped.has(item.id)) continue;
                 if (this.isOlderThanRetention(item, cutoff)) {
                     this.state.queue.add(item.id);
                 }
@@ -920,7 +941,8 @@
                             continue;
                         }
                         const before = this.state.vault.size;
-                        this.parseResponse(data, modeKey);
+                        this.state.activeFetchOp = target.name;
+                        this.parseResponse(data, modeKey, target.name);
                         added = this.state.vault.size - before;
                         if (!this.state.isAutoRunning) {
                             this.log(added > 0 ? `Scan Complete via ${target.name} (+${added})` : `Scan Complete via ${target.name} (no new items)`);
@@ -973,7 +995,7 @@
                 || null;
         }
 
-        ingestTweetResult(raw, modeKey) {
+        ingestTweetResult(raw, modeKey, fetchOp = this.state.activeFetchOp) {
             const mode = MODES[modeKey] || this.getModeConfig();
             const result = this.unwrapTweetResult(raw);
             if (!result) return false;
@@ -1012,8 +1034,8 @@
                     // UserTweets-shaped retweet wrapper
                     accept = true;
                     vaultSourceId = sourceTweetId;
-                } else if (!isRetweet) {
-                    // UserRepostsTimeline often returns the original tweet itself
+                } else if (!isRetweet && fetchOp === 'UserRepostsTimeline') {
+                    // Only treat bare tweets as reposts when the dedicated timeline returned them
                     accept = true;
                     vaultSourceId = tweetId;
                 }
@@ -1046,7 +1068,7 @@
          * GraphQL responses for timelines are deeply nested and vary in structure.
          * modeKey must match the request that produced `obj` (not the live UI mode).
          */
-        parseResponse(obj, modeKey = this.state.mode) {
+        parseResponse(obj, modeKey = this.state.mode, fetchOp = this.state.activeFetchOp) {
             let nextCursor = null;
 
             const walker = (o) => {
@@ -1061,7 +1083,7 @@
 
                 const raw = this.extractRawTweetResult(o);
                 if (raw) {
-                    this.ingestTweetResult(raw, modeKey);
+                    this.ingestTweetResult(raw, modeKey, fetchOp);
                     // Stop descending into this tweet leaf to avoid duplicate walks
                     return;
                 }
@@ -1071,7 +1093,9 @@
             };
             
             walker(obj);
-            this.state.cursor = nextCursor;
+            // Only advance/clear when the response actually yielded a cursor value;
+            // missing cursor on a successful page means end-of-timeline.
+            this.state.cursor = nextCursor || null;
             this.renderList();
         }
 
@@ -1281,7 +1305,8 @@
                         break;
                     }
 
-                    const before = this.state.vault.size;
+                    const beforeSize = this.state.vault.size;
+                    const beforeCursor = this.state.cursor;
                     this.log(`Auto-clean: loading older page… (${pages + 1})`);
                     const result = await this.fetchItems({ reset: false });
                     pages += 1;
@@ -1291,14 +1316,17 @@
                         await new Promise(res => setTimeout(res, 1500));
                         continue;
                     }
-                    if (this.state.vault.size === before) {
+                    if (this.state.vault.size > beforeSize || (this.state.cursor && this.state.cursor !== beforeCursor)) {
+                        idle = 0;
+                    } else if (!this.state.cursor) {
+                        this.log(`Auto-clean complete — timeline end (kept last ${days}d)`);
+                        break;
+                    } else {
                         idle += 1;
                         if (idle >= 3) {
-                            this.log(`Auto-clean complete — no more new items (kept last ${days}d)`);
+                            this.log(`Auto-clean complete — no more progress (kept last ${days}d)`);
                             break;
                         }
-                    } else {
-                        idle = 0;
                     }
                 }
             } finally {
@@ -1339,6 +1367,7 @@
                     const sourceId = item?.sourceTweetId || id;
                     if (!sourceId) {
                         console.error(`Skipping repost ${id}: missing source_tweet_id`);
+                        this.state.skipped.add(id);
                         this.state.queue.delete(id);
                         continue;
                     }
@@ -1368,6 +1397,7 @@
                             this.state.deleted.add(id);
                             this.state.vault.delete(id);
                             this.state.queue.delete(id);
+                            this.state.skipped.delete(id);
                             document.getElementById(`card-${id}`)?.remove();
                             this.updateCounters();
                             completed = true;
@@ -1376,14 +1406,21 @@
                             await new Promise(res => setTimeout(res, 60000));
                             if (attempts >= 5) {
                                 console.error(`Giving up on ${id} after repeated rate limits`);
+                                // Permanent give-up — do not re-queue in auto-clean
+                                this.state.skipped.add(id);
+                                this.state.queue.delete(id);
                                 completed = true;
                             }
                         } else {
                             console.error(`Action failed for ${id}: HTTP ${r.status}`);
+                            this.state.skipped.add(id);
+                            this.state.queue.delete(id);
                             completed = true;
                         }
                     } catch (e) {
                         console.error("Action Error:", e);
+                        this.state.skipped.add(id);
+                        this.state.queue.delete(id);
                         completed = true;
                     }
                 }
