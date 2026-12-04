@@ -34,6 +34,8 @@
     // Prevent multiple instances of the sidebar from being added
     if (document.getElementById('trt-sidebar')) return;
 
+    const VERSION = '1.4';
+
     const MODES = {
         tweets: {
             key: 'tweets',
@@ -93,7 +95,9 @@
         #trt-sidebar { position: fixed; top: 0; right: 0; width: 450px; height: 100vh; background: rgba(0,0,0,0.95); color: #fff; z-index: 999999; font-family: Inter, -apple-system, sans-serif; display: flex; flex-direction: column; border-left: 1px solid #333; backdrop-filter: blur(15px); box-shadow: -10px 0 30px rgba(0,0,0,0.8); }
         .trt-header { padding: 24px; border-bottom: 1px solid #2f3336; }
         .trt-title-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+        .trt-title-wrap { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
         .trt-title { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; color: #1d9bf0; text-transform: uppercase; }
+        .trt-version { font-size: 11px; font-weight: 600; color: #71767b; font-family: ui-monospace, monospace; letter-spacing: 0.2px; }
         #trt-status { font-size: 12px; color: #71767b; font-family: ui-monospace, monospace; }
         .trt-close { background: #202327; border: none; color: #fff; width: 32px; height: 32px; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: 0.2s; }
         .trt-close:hover { background: #f4212e; }
@@ -145,7 +149,10 @@
     </style>
     <div class="trt-header">
         <div class="trt-title-row">
-            <div class="trt-title">Tweet Removal Tool</div>
+            <div class="trt-title-wrap">
+                <div class="trt-title">Tweet Removal Tool</div>
+                <span class="trt-version" id="trt-version">v${VERSION}</span>
+            </div>
             <button class="trt-close" id="trt-close-btn">&times;</button>
         </div>
         <div id="trt-status">System Standby</div>
