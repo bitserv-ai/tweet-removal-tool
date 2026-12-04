@@ -1,19 +1,15 @@
 /**
- * background.js
- * Listens for the extension icon click and loads the Tweet Removal Tool
- * by executing its script within the page context. 
- * This adds the tool’s independent sidebar UI to the DOM without
- * modifying or overriding Twitter/X client code.
+ * Injects Tweet Removal Tool into the active x.com / twitter.com tab
+ * when the extension action is clicked. No page code is patched —
+ * the sidebar is appended as its own DOM tree.
  */
-
 chrome.action.onClicked.addListener((tab) => {
-    // Guard to ensure we only run on supported domains
-    const isTwitter = tab.url && (tab.url.includes('x.com') || tab.url.includes('twitter.com'));
-    
-    if (isTwitter) {
-        chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            files: ['tweet_removal_tool.js']
-        });
-    }
+    if (!tab?.id || !tab.url) return;
+    const onX = /https?:\/\/(www\.)?(x|twitter)\.com\//i.test(tab.url);
+    if (!onX) return;
+
+    chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['tweet_removal_tool.js']
+    }).catch((err) => console.warn('TRT inject failed', err));
 });
