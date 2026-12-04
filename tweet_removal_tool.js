@@ -192,7 +192,7 @@
                     </div>
                     <div class="trt-input-group" style="margin:8px 0 12px;">
                         <span class="trt-label">Select older than last</span>
-                        <div class="trt-retain-hint">Keeps the last N days. Auto-clean keeps loading + deleting older items until that boundary is reached.</div>
+                        <div class="trt-retain-hint">Keeps the last N days. The selected period stays locked until auto-clean finishes processing everything older.</div>
                         <div class="trt-retain-row" id="trt-retain-row">
                             <button type="button" class="trt-retain-btn" data-days="7">7 days</button>
                             <button type="button" class="trt-retain-btn" data-days="14">14 days</button>
@@ -454,12 +454,12 @@
         /**
          * Clears all local data and UI items.
          */
-        flushState({ keepMode = true } = {}) {
+        flushState({ keepMode = true, keepRetain = false } = {}) {
             this.state.vault.clear();
             this.state.queue.clear();
             this.state.deleted.clear();
             this.state.cursor = null;
-            this.state.retainDays = null;
+            if (!keepRetain) this.state.retainDays = null;
             this.state.stopAuto = true;
             this.state.isAutoRunning = false;
             if (!keepMode) this.state.mode = 'tweets';
@@ -525,7 +525,12 @@
 
         syncRetainUI() {
             document.querySelectorAll('.trt-retain-btn').forEach(btn => {
-                btn.classList.toggle('active', Number(btn.dataset.days) === this.state.retainDays);
+                const isActive = Number(btn.dataset.days) === this.state.retainDays;
+                btn.classList.toggle('active', isActive);
+                // Lock the period controls while auto-clean is working through the queue
+                btn.disabled = this.state.isAutoRunning;
+                btn.style.opacity = this.state.isAutoRunning && !isActive ? '0.45' : '1';
+                btn.style.cursor = this.state.isAutoRunning ? 'not-allowed' : 'pointer';
             });
             this.syncAutoUI();
         }
@@ -565,7 +570,12 @@
          */
         selectOlderThan(days) {
             if (!Number.isFinite(days) || days <= 0) return;
-            if (this.state.isAutoRunning) return;
+            // Period stays locked for the whole auto-clean run
+            if (this.state.isAutoRunning || this.state.isActing) {
+                this.log(`Keep-last ${this.state.retainDays}d stays active until auto-clean finishes`);
+                this.syncRetainUI();
+                return;
+            }
 
             if (this.state.retainDays === days) {
                 this.state.retainDays = null;
@@ -717,13 +727,16 @@
                 }
 
                 if (this.state.stopAuto) {
-                    this.log(`Auto-clean stopped · ${this.state.deleted.size} ${mode.actionPast.toLowerCase()}`);
+                    this.log(`Auto-clean stopped · ${this.state.deleted.size} ${mode.actionPast.toLowerCase()} · keep-last ${days}d still active`);
                 } else if (pages >= maxPages) {
                     this.log(`Auto-clean paused at page cap (${maxPages}) · ${this.state.deleted.size} done — run again to continue`);
                 }
             } finally {
                 this.state.isAutoRunning = false;
                 this.state.stopAuto = false;
+                // Period selection remains until the user clears it
+                if (this.state.retainDays != null) this.applyRetentionSelection();
+                this.syncRetainUI();
                 this.syncAutoUI();
                 this.updateCounters();
             }
@@ -1119,15 +1132,19 @@
             // Bind checkbox changes to the queue state
             list.querySelectorAll('.trt-checkbox').forEach(cb => {
                 cb.onchange = (e) => {
+                    // While auto-clean runs, keep the N-days selection authoritative
+                    if (this.state.isAutoRunning) {
+                        e.target.checked = this.state.queue.has(e.target.dataset.tid);
+                        return;
+                    }
                     const id = e.target.dataset.tid;
                     e.target.checked ? this.state.queue.add(id) : this.state.queue.delete(id);
-                    // Manual edits leave the retention preset, but drop its highlight
+                    // Keep the period selection sticky; only refresh kept/older styling
                     if (this.state.retainDays != null) {
-                        this.state.retainDays = null;
-                        this.syncRetainUI();
-                        document.querySelectorAll('.trt-card').forEach(card => card.classList.remove('trt-kept'));
+                        this.applySelectionToUI();
                     }
                     this.updateCounters();
+                    this.syncRetainUI();
                 };
             });
 
@@ -1177,8 +1194,22 @@
          * Selects or deselects all currently visible items.
          */
         toggleSelectAll() {
-            this.state.retainDays = null;
-            this.syncRetainUI();
+            if (this.state.isAutoRunning || this.state.isActing) return;
+
+            // With an active keep-last period, Select All means all older-than-N items
+            if (this.state.retainDays != null) {
+                const olderCount = this.countOlderThanRetention();
+                if (this.state.queue.size === olderCount && olderCount > 0) {
+                    this.state.queue.clear();
+                } else {
+                    this.applyRetentionSelection();
+                }
+                this.applySelectionToUI();
+                this.syncRetainUI();
+                this.updateCounters();
+                return;
+            }
+
             const cbs = document.querySelectorAll('.trt-checkbox');
             const allChecked = Array.from(cbs).every(c => c.checked);
             cbs.forEach(c => {
@@ -1273,6 +1304,9 @@
             } finally {
                 this.state.isAutoRunning = false;
                 this.state.stopAuto = false;
+                // Period selection remains until the user clears it
+                if (this.state.retainDays != null) this.applyRetentionSelection();
+                this.syncRetainUI();
                 this.syncAutoUI();
                 this.updateCounters();
             }
