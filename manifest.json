@@ -1,7 +1,7 @@
 {
     "manifest_version": 3,
     "name": "TweetRemovalTool",
-    "version": "1.6.3",
+    "version": "1.6.4",
     "description": "Review and remove your X tweets, replies, reposts, and likes locally in the browser.",
     "permissions": [
         "activeTab",

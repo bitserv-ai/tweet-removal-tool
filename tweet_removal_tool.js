@@ -1,5 +1,5 @@
 /**
- * TweetRemovalTool — v1.6.3
+ * TweetRemovalTool — v1.6.4
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -21,6 +21,8 @@
  * v1.6.3 (F11/F13–F16/F18–F22): prefetch abort on retain clear; skip deleted on ingest;
  * partial GraphQL errors; textContent log; DeleteRetweet source guard; origin-aware API;
  * light render delegation.
+ * v1.6.4: registry discovery runs on its own abort signal and locks init/mode/retain
+ * controls while starting; aborted discovery never installs fallback registry.
  */
 (function () {
     // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
@@ -30,7 +32,7 @@
     // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '1.6.3';
+    const VERSION = '1.6.4';
     const DAY_MS = 24 * 60 * 60 * 1000;
     const ACTION_DELAY_MS = 600;
     const RATE_LIMIT_WAIT_MS = 60_000;
@@ -304,6 +306,10 @@
                 try {
                     this.scan(await (await fetch(url, { signal })).text());
                 } catch (_) { /* ignore */ }
+            }
+
+            if (signal?.aborted) {
+                return { aborted: true, bearer: null, endpoints: {}, provenance: null };
             }
 
             const tracked = [...new Set([...REQUIRED_OPS, ...REPLY_OPS, ...Object.keys(FALLBACK_OPS)])];
@@ -616,11 +622,13 @@
                 isFetching: false,
                 isActing: false,
                 isAutoRunning: false,
+                isStarting: false,
                 activeFetchOp: null
             };
             this.provenance = { live: [], fallback: [], missingLive: [], missing: [] };
             this.runId = 0;
             this.abortController = new AbortController();
+            this.discoveryController = new AbortController();
             this.destroyed = false;
             this._listDelegated = false;
         }
@@ -658,6 +666,7 @@
 
         destroy() {
             if (this.destroyed) return;
+            this.discoveryController.abort();
             this.abortRun();
             this.destroyed = true;
             document.getElementById('trt-sidebar')?.remove();
@@ -737,24 +746,59 @@
             el.textContent = String(msg ?? '');
         }
 
+        /** Registry discovery has its own signal; run aborts (flush/mode/stop) must not cancel it. */
         async start() {
-            this.buildUI();
+            if (this.state.isStarting || this.destroyed) return;
+            if (!this.$('trt-sidebar')) this.buildUI();
+            if (!this.auth.bearer) {
+                const identity = this.resolveIdentity();
+                this.auth.uid = identity.uid;
+                this.auth.handle = identity.handle;
+                this.auth.csrf = cookie('ct0') || this.auth.csrf;
+            }
+            this.state.isStarting = true;
+            this.syncAllUI();
             this.log('Analysing Registry...', { level: 'busy' });
-            const disc = await this.discovery.discover({ signal: this.abortController.signal });
-            if (this.destroyed) return;
-            this.auth.bearer = disc.bearer;
-            this.auth.endpoints = disc.endpoints;
-            this.provenance = disc.provenance;
+            try {
+                await this.runDiscovery();
+            } finally {
+                if (!this.destroyed) {
+                    this.state.isStarting = false;
+                    this.syncAllUI();
+                }
+            }
+        }
 
-            const missing = REQUIRED_OPS.filter((op) => !this.auth.endpoints[op]);
-            const hasReplies = REPLY_OPS.some((op) => this.auth.endpoints[op]);
-            if (!this.auth.bearer || missing.length || !hasReplies) {
+        async runDiscovery() {
+            const signal = this.discoveryController.signal;
+            let disc;
+            try {
+                disc = await this.discovery.discover({ signal });
+            } catch (err) {
+                if (this.destroyed) return;
+                this.log(`Registry discovery failed — ${err?.message || 'unknown error'}. Click Initialise Search to retry.`, { level: 'error' });
+                return;
+            }
+            if (this.destroyed) return;
+            if (disc.aborted || signal.aborted) {
+                this.log('Registry discovery was cancelled — Click Initialise Search to retry.', { level: 'error' });
+                return;
+            }
+
+            const endpoints = disc.endpoints;
+            const missing = REQUIRED_OPS.filter((op) => !endpoints[op]);
+            const hasReplies = REPLY_OPS.some((op) => endpoints[op]);
+            if (!disc.bearer || missing.length || !hasReplies) {
                 const gaps = [...missing];
-                if (!this.auth.bearer) gaps.unshift('Bearer');
+                if (!disc.bearer) gaps.unshift('Bearer');
                 if (!hasReplies) gaps.push('UserRepliesTimeline|UserTweetsAndReplies');
                 this.log(`Registry Error: Incomplete Discovery.${gaps.length ? ` Missing: ${gaps.join(', ')}` : ''}`, { level: 'error' });
                 return;
             }
+
+            this.auth.bearer = disc.bearer;
+            this.auth.endpoints = endpoints;
+            this.provenance = disc.provenance;
 
             this.$('trt-uid').value = this.auth.uid || 'Not Detected';
             this.$('trt-handle').value = this.auth.handle !== 'Unknown' ? `@${this.auth.handle}` : 'Unknown (Using UID)';
@@ -839,6 +883,11 @@
         }
 
         beginSearch() {
+            if (this.state.isStarting) return;
+            if (!this.auth.bearer || !this.auth.uid) {
+                this.start();
+                return;
+            }
             this.flushState({ keepRetain: false });
             this.fetchItems({ reset: true });
         }
@@ -900,6 +949,7 @@
 
         selectOlderThan(days) {
             if (!Number.isFinite(days) || days <= 0) return;
+            if (this.state.isStarting) return;
             if (this.state.isAutoRunning || this.state.isActing) {
                 this.log(`Keep-last ${this.state.retainDays}d stays locked until the current run stops`);
                 this.syncRetainUI();
@@ -1101,6 +1151,10 @@
         }
 
         setMode(modeKey) {
+            if (this.state.isStarting) {
+                this.syncModeUI();
+                return;
+            }
             if (!MODES[modeKey] || modeKey === this.state.mode) {
                 this.syncModeUI();
                 return;
@@ -1122,7 +1176,7 @@
 
         syncModeUI() {
             const mode = this.mode();
-            const busy = this.state.isActing || this.state.isAutoRunning;
+            const busy = this.state.isActing || this.state.isAutoRunning || this.state.isStarting;
             document.querySelectorAll('.trt-mode-btn').forEach((btn) => {
                 btn.classList.toggle('active', btn.dataset.mode === mode.key);
                 btn.disabled = busy;
@@ -1152,7 +1206,7 @@
         }
 
         syncRetainUI() {
-            const busy = this.state.isActing || this.state.isAutoRunning;
+            const busy = this.state.isActing || this.state.isAutoRunning || this.state.isStarting;
             document.querySelectorAll('.trt-retain-btn').forEach((btn) => {
                 const active = Number(btn.dataset.days) === this.state.retainDays;
                 btn.classList.toggle('active', active);
@@ -1181,7 +1235,16 @@
             }
         }
 
+        syncInitUI() {
+            const btn = this.$('trt-init-btn');
+            if (!btn) return;
+            btn.disabled = this.state.isStarting;
+            btn.style.opacity = this.state.isStarting ? '0.45' : '1';
+            btn.style.cursor = this.state.isStarting ? 'not-allowed' : 'pointer';
+        }
+
         syncAllUI() {
+            this.syncInitUI();
             this.syncModeUI();
             this.syncRetainUI();
             this.syncAutoUI();
