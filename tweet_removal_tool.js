@@ -1,5 +1,5 @@
 /**
- * Advanced Tweet Removal Tool — v1.6.5
+ * Advanced Tweet Removal Tool — v1.6.6
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -25,6 +25,9 @@
  * controls while starting; aborted discovery never installs fallback registry.
  * v1.6.5: decode X's HTML-entity-encoded full_text once (no HTML injection) before
  * escaping; restore card/button hover transitions and small layout polish.
+ * v1.6.6: Snowflake sortIndex decode for likes/reposts; honest likes auto-clean consent;
+ * discovery live≠fallback; identity re-resolve; GET 429 backoff; bundle fetch timeout;
+ * abort prefetch before manual batch; sticky included selections; README align.
  */
 (function () {
     // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
@@ -34,11 +37,12 @@
     // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '1.6.5';
+    const VERSION = '1.6.6';
     const DAY_MS = 24 * 60 * 60 * 1000;
     const ACTION_DELAY_MS = 600;
     const RATE_LIMIT_WAIT_MS = 60_000;
     const REQUEST_TIMEOUT_MS = 30_000;
+    const DISCOVERY_BUNDLE_TIMEOUT_MS = 18_000;
     const MAX_RATE_LIMIT_WAIT_MS = 15 * 60 * 1000;
     const MAX_ACTION_ATTEMPTS = 5;
     const MAX_AUTO_PAGES = 200;
@@ -81,7 +85,7 @@
             actionVerb: 'Unlike',
             actionPast: 'Unliked',
             confirmNoun: 'likes',
-            hint: 'Likes live at x.com/i/history/likes. Keep-last uses like time from timeline order (sortIndex) when available; otherwise tweet date (cards say “Tweet date”). Period stays locked until auto-clean finishes.'
+            hint: 'Likes live at x.com/i/history/likes. Keep-last uses like time when timeline sortIndex decodes (epoch or Snowflake); otherwise tweet date (cards say “Tweet date”). Period stays locked until auto-clean finishes.'
         }
     };
 
@@ -222,18 +226,32 @@
     };
 
     /**
-     * X often encodes event time (like/repost ordering) as epoch-ms in entry.sortIndex.
-     * Accept only values inside a plausible ms window; optionally seconds → ms.
+     * X timeline entry.sortIndex may be epoch-ms, epoch-seconds, or a Twitter Snowflake.
+     * Prefer epoch windows first; Snowflake-scale values (>1e15, outside ms window) decode
+     * via BigInt: (n >> 22) + 1288834974657, then the same plausible ms window.
      */
     const timestampFromSortIndex = (sortIndex) => {
         if (sortIndex == null || sortIndex === '') return null;
-        const n = Number(sortIndex);
-        if (!Number.isFinite(n) || n <= 0) return null;
         const minMs = Date.UTC(2010, 0, 1);
         const maxMs = Date.now() + DAY_MS;
-        if (n >= minMs && n <= maxMs) return Math.floor(n);
-        const asMs = Math.floor(n * 1000);
-        if (n >= minMs / 1000 && n <= maxMs / 1000 && asMs >= minMs && asMs <= maxMs) return asMs;
+
+        const n = Number(sortIndex);
+        if (Number.isFinite(n) && n > 0) {
+            if (n >= minMs && n <= maxMs) return Math.floor(n);
+            const asMs = Math.floor(n * 1000);
+            if (n >= minMs / 1000 && n <= maxMs / 1000 && asMs >= minMs && asMs <= maxMs) return asMs;
+        }
+
+        // Snowflake path — Number loses precision above 2^53, so use BigInt on the raw string.
+        try {
+            const raw = typeof sortIndex === 'bigint' ? sortIndex : BigInt(String(sortIndex).trim());
+            if (raw > 1_000_000_000_000_000n) { // > 1e15 and not already in epoch-ms window above
+                const TWITTER_EPOCH = 1288834974657n;
+                const ms = Number((raw >> 22n) + TWITTER_EPOCH);
+                if (Number.isFinite(ms) && ms >= minMs && ms <= maxMs) return Math.floor(ms);
+            }
+        } catch (_) { /* ignore non-integer / overflow */ }
+
         return null;
     };
 
@@ -290,10 +308,16 @@
             while ((m = reverse.exec(text))) this.register(m[1], m[2]);
         }
 
+        isLiveOp(op) {
+            const ep = this.registry.get(op);
+            return !!(ep && ep.source !== 'fallback');
+        }
+
         ready() {
+            // Only live (non-fallback) ops count — retries must not short-circuit on prior fallbacks.
             return !!this.bearer
-                && REQUIRED_OPS.every((op) => this.registry.has(op))
-                && REPLY_OPS.some((op) => this.registry.has(op));
+                && REQUIRED_OPS.every((op) => this.isLiveOp(op))
+                && REPLY_OPS.some((op) => this.isLiveOp(op));
         }
 
         applyFallbacks() {
@@ -307,7 +331,43 @@
             return applied;
         }
 
+        /** Per-URL fetch signal: discovery abort + short timeout (does not kill other URLs). */
+        bundleFetchSignal(discoverySignal) {
+            const timeoutMs = DISCOVERY_BUNDLE_TIMEOUT_MS;
+            if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+                try {
+                    const timed = AbortSignal.timeout(timeoutMs);
+                    if (discoverySignal && typeof AbortSignal.any === 'function') {
+                        return { signal: AbortSignal.any([discoverySignal, timed]), cleanup: null };
+                    }
+                    return { signal: timed, cleanup: null };
+                } catch (_) { /* fall through */ }
+            }
+            const local = new AbortController();
+            const timer = setTimeout(() => local.abort(), timeoutMs);
+            const onAbort = () => local.abort();
+            if (discoverySignal) {
+                if (discoverySignal.aborted) {
+                    clearTimeout(timer);
+                    local.abort();
+                } else {
+                    discoverySignal.addEventListener('abort', onAbort, { once: true });
+                }
+            }
+            return {
+                signal: local.signal,
+                cleanup: () => {
+                    clearTimeout(timer);
+                    discoverySignal?.removeEventListener?.('abort', onAbort);
+                }
+            };
+        }
+
         async discover({ signal } = {}) {
+            // Fresh registry each run so a prior applyFallbacks cannot poison live/ready.
+            this.registry = new Map();
+            this.bearer = null;
+
             const scripts = [...document.querySelectorAll('script')];
             scripts.filter((s) => !s.src).forEach((s) => this.scan(s.textContent || ''));
 
@@ -321,9 +381,13 @@
 
             for (const url of external) {
                 if (this.ready() || signal?.aborted) break;
+                const { signal: fetchSignal, cleanup } = this.bundleFetchSignal(signal);
                 try {
-                    this.scan(await (await fetch(url, { signal })).text());
-                } catch (_) { /* ignore */ }
+                    this.scan(await (await fetch(url, { signal: fetchSignal })).text());
+                } catch (_) { /* timeout / network — try remaining URLs */ }
+                finally {
+                    cleanup?.();
+                }
             }
 
             if (signal?.aborted) {
@@ -331,8 +395,8 @@
             }
 
             const tracked = [...new Set([...REQUIRED_OPS, ...REPLY_OPS, ...Object.keys(FALLBACK_OPS)])];
-            const live = tracked.filter((op) => this.registry.has(op));
-            const missingLive = tracked.filter((op) => !this.registry.has(op));
+            const live = tracked.filter((op) => this.isLiveOp(op));
+            const missingLive = tracked.filter((op) => !this.isLiveOp(op));
             const fallback = this.applyFallbacks();
             const missing = tracked.filter((op) => !this.registry.has(op));
             return {
@@ -633,6 +697,7 @@
                 vault: new Map(),
                 queue: new Set(),
                 excluded: new Set(),
+                included: new Set(),
                 deleted: new Set(),
                 skipped: new Set(),
                 cursor: null,
@@ -770,12 +835,11 @@
         async start() {
             if (this.state.isStarting || this.destroyed) return;
             if (!this.$('trt-sidebar')) this.buildUI();
-            if (!this.auth.bearer) {
-                const identity = this.resolveIdentity();
-                this.auth.uid = identity.uid;
-                this.auth.handle = identity.handle;
-                this.auth.csrf = cookie('ct0') || this.auth.csrf;
-            }
+            // Always re-resolve identity (uid/handle/csrf) — not only when bearer is missing.
+            const identity = this.resolveIdentity();
+            this.auth.uid = identity.uid;
+            this.auth.handle = identity.handle;
+            this.auth.csrf = cookie('ct0') || this.auth.csrf;
             this.state.isStarting = true;
             this.syncAllUI();
             this.log('Analysing Registry...', { level: 'busy' });
@@ -826,7 +890,7 @@
 
             // F12: never claim Security Verified without a resolved session uid.
             if (!this.auth.uid) {
-                this.log('Login required — open x.com while signed in, then reinject. twid/uid not detected.', { level: 'error' });
+                this.log('Login required — Close the sidebar, then click the extension again (reinject) while signed in on x.com. twid/uid not detected.', { level: 'error' });
                 console.info('TRT op provenance', this.provenance);
                 return;
             }
@@ -849,6 +913,7 @@
             this.state.vault.clear();
             this.state.queue.clear();
             this.state.excluded.clear();
+            this.state.included.clear();
             this.state.deleted.clear();
             this.state.skipped.clear();
             this.state.cursor = null;
@@ -946,10 +1011,16 @@
             if (this.state.isActing && !this.state.isAutoRunning) return;
             const cutoff = this.retentionCutoff();
             this.state.queue.clear();
-            if (cutoff == null) return;
+            if (cutoff == null) {
+                this.state.included.clear();
+                return;
+            }
             for (const item of this.state.vault.values()) {
                 if (this.state.skipped.has(item.id) || this.state.excluded.has(item.id)) continue;
-                if (this.isOlder(item, cutoff)) this.state.queue.add(item.id);
+                // Older items + manually included (kept/newer) items; excluded/skipped stay out.
+                if (this.isOlder(item, cutoff) || this.state.included.has(item.id)) {
+                    this.state.queue.add(item.id);
+                }
             }
             this.applySelectionToUI();
         }
@@ -980,6 +1051,7 @@
                 this.state.retainDays = null;
                 this.abortRun();
                 this.state.queue.clear();
+                this.state.included.clear();
                 this.applySelectionToUI();
                 this.syncAllUI();
                 this.log('Retention selection cleared');
@@ -1010,6 +1082,10 @@
                 pages += 1;
                 if (!this.isRunCurrent(token) || result?.abandoned) return;
                 if (this.state.retainDays !== days) return;
+                if (result?.authFailed) {
+                    this.log('Prefetch aborted — auth failure on timeline fetch', { level: 'error' });
+                    return;
+                }
                 if (result?.cursorCycle) break;
                 // Abandoned fetches return above — do not treat them as hard failures.
                 if (!result?.ok) {
@@ -1023,7 +1099,7 @@
                 // Idle = no raw tweet entries (cursor change alone does not count as progress).
                 if (raw > 0 || vaultProgress) {
                     idle = 0;
-                    if (raw > 0 && !this.state.cursor) {
+                    if (result.cursorMissingWithEntries || (raw > 0 && !this.state.cursor)) {
                         this.log('Prefetch stopped — page had tweets but no bottom cursor', { level: 'error' });
                         break;
                     }
@@ -1070,7 +1146,18 @@
             const excludedNote = this.state.excluded.size
                 ? `\n${this.state.excluded.size} item(s) you unchecked will be kept.`
                 : '';
-            const ok = confirm(`Auto-clean ${mode.label}: permanently ${mode.actionVerb.toLowerCase()} EVERY ${mode.confirmNoun.replace(/s$/, '')} older than the last ${days} days.\n\nScope: all pages of your timeline (up to ${MAX_AUTO_PAGES} pages), not just the ${this.state.vault.size} currently loaded.${excludedNote}\n\nYou can stop anytime.`);
+            let timeAxisNote = '';
+            if (mode.key === 'likes') {
+                const likeItems = [...this.state.vault.values()].filter((i) => i.kind === 'like');
+                const withEntry = likeItems.filter((i) => i.timeSource === 'entry').length;
+                const withTweetDate = likeItems.length - withEntry;
+                if (likeItems.length && withEntry === 0) {
+                    timeAxisNote = '\n\nIMPORTANT: Like time is unavailable from the loaded timeline — keep-last uses TWEET DATE (not when you liked). Fresh likes on old tweets may be removed.';
+                } else if (withTweetDate > 0) {
+                    timeAxisNote = `\n\nNote: ${withTweetDate} like(s) fall back to tweet date (not like time); cards labeled “Tweet date” may be recent likes on older tweets.`;
+                }
+            }
+            const ok = confirm(`Auto-clean ${mode.label}: permanently ${mode.actionVerb.toLowerCase()} EVERY ${mode.confirmNoun.replace(/s$/, '')} older than the last ${days} days.\n\nScope: all pages of your timeline (up to ${MAX_AUTO_PAGES} pages), not just the ${this.state.vault.size} currently loaded.${excludedNote}${timeAxisNote}\n\nYou can stop anytime.`);
             if (!ok) return;
 
             const token = this.currentToken();
@@ -1135,7 +1222,7 @@
                     const vaultProgress = this.state.vault.size > beforeSize;
                     const cursorProgress = !!(this.state.cursor && this.state.cursor !== beforeCursor);
 
-                    if (raw > 0 && !this.state.cursor) {
+                    if (result.cursorMissingWithEntries || (raw > 0 && !this.state.cursor)) {
                         // Missing cursor with raw entries is an error, not a silent end.
                         this.log(`Auto-clean stopped — page returned ${raw} tweet entries but no bottom cursor · ${this.formatRunSummary(mode, days)}`, { level: 'error' });
                         break;
@@ -1214,7 +1301,9 @@
                     if (likeItems.length && usingTweetDate && !usingLikeTime) {
                         hint.textContent = 'Keep-last uses tweet date for likes (like time unavailable from timeline). Period stays locked until auto-clean finishes.';
                     } else if (likeItems.length && usingTweetDate && usingLikeTime) {
-                        hint.textContent = 'Keep-last prefers like time from timeline order; some items fall back to tweet date (labeled on cards). Period stays locked until auto-clean finishes.';
+                        hint.textContent = 'Keep-last prefers like time (epoch/Snowflake sortIndex); some items fall back to tweet date (labeled on cards). Period stays locked until auto-clean finishes.';
+                    } else if (likeItems.length && usingLikeTime) {
+                        hint.textContent = 'Keep-last uses like time from timeline sortIndex (epoch or Snowflake). Period stays locked until auto-clean finishes.';
                     } else {
                         hint.textContent = mode.hint || DEFAULT_RETAIN_HINT;
                     }
@@ -1427,14 +1516,35 @@
                     const variables = this.buildVariables();
                     const url = `${origin}${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
                     try {
-                        const r = await fetch(url, {
-                            headers: this.authHeaders({ json: true }),
-                            credentials: 'include',
-                            signal: requestSignal(token)
-                        });
-                        if (isStale()) {
-                            return { ...empty, abandoned: true };
+                        let rateLimitAttempts = 0;
+                        let r = null;
+                        // 429: wait via rateLimitWaitMs + abortableSleep, then retry same target
+                        // instead of burning three quick failures across ops.
+                        while (true) {
+                            r = await fetch(url, {
+                                headers: this.authHeaders({ json: true }),
+                                credentials: 'include',
+                                signal: requestSignal(token)
+                            });
+                            if (isStale()) {
+                                return { ...empty, abandoned: true };
+                            }
+                            if (r.status !== 429) break;
+                            rateLimitAttempts += 1;
+                            if (rateLimitAttempts > MAX_ACTION_ATTEMPTS) {
+                                lastError = new Error(`${target.name} HTTP 429 (exhausted retries)`);
+                                r = null;
+                                break;
+                            }
+                            const waitMs = rateLimitWaitMs(r);
+                            this.log(`Timeline rate limited — waiting ${Math.round(waitMs / 1000)}s, then retrying…`, { level: 'error' });
+                            if (!await this.abortableSleep(waitMs, token)) {
+                                return { ...empty, abandoned: true };
+                            }
+                            if (isStale()) return { ...empty, abandoned: true };
                         }
+                        if (!r) continue;
+
                         if (r.status === 401 || r.status === 403) {
                             lastError = new Error(`${target.name} auth HTTP ${r.status}`);
                             this.log(`Auth failure (HTTP ${r.status}) — refresh the page and sign in again`, { level: 'error' });
@@ -1561,12 +1671,18 @@
                 if (!cb || !list.contains(cb)) return;
                 const id = cb.dataset.tid;
                 if (!id) return;
-                // Honored by processQueue via queue.has; excluded survives retention rebuilds.
+                // Honored by processQueue via queue.has; excluded/included survive retention rebuilds.
                 if (cb.checked) {
                     this.state.excluded.delete(id);
                     this.state.queue.add(id);
+                    // Manually opting in a kept (not-older) item — sticky across Load More / prefetch.
+                    if (this.state.retainDays != null) {
+                        const item = this.state.vault.get(id);
+                        if (item && !this.isOlder(item)) this.state.included.add(id);
+                    }
                 } else {
                     this.state.excluded.add(id);
+                    this.state.included.delete(id);
                     this.state.queue.delete(id);
                 }
                 if (this.state.retainDays != null && !(this.state.isActing && !this.state.isAutoRunning)) {
@@ -1676,9 +1792,11 @@
                     this.state.queue.add(id);
                 } else {
                     this.state.excluded.add(id);
+                    this.state.included.delete(id);
                     this.state.queue.delete(id);
                 }
             });
+            if (allChecked) this.state.included.clear();
             document.querySelectorAll('.trt-card').forEach((card) => card.classList.remove('trt-kept'));
             this.updateCounters();
         }
@@ -1689,17 +1807,21 @@
             const count = this.state.queue.size;
             if (!confirm(`Confirm: ${mode.actionVerb} ${count} ${mode.confirmNoun} permanently?\n\nOnly the ${count} currently selected item(s) will be processed. Auto-clean is not started.`)) return;
 
+            // N3: abandon in-flight prefetch/GET before mutations (no parallel GET+POST).
+            if (this.state.isFetching) {
+                this.abortRun();
+                const deadline = Date.now() + 3000;
+                while (this.state.isFetching && Date.now() < deadline) {
+                    await sleep(50);
+                }
+                this.state.isFetching = false;
+                this.syncAutoUI();
+            }
+
             const token = this.currentToken();
             const result = await this.processQueue(token);
+            // Auth/identity failures already logged + abortRun inside processQueue (token stale).
             if (!this.isRunCurrent(token)) return;
-            if (result.identityFailed) {
-                this.log(`Batch aborted — identity check failed · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped`, { level: 'error' });
-                return;
-            }
-            if (result.authFailed) {
-                this.log(`Batch aborted — auth failure · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped`, { level: 'error' });
-                return;
-            }
             this.log(result.ok
                 ? `Batch Complete · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped/failed`
                 : `Batch stopped · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} skipped/failed`,
