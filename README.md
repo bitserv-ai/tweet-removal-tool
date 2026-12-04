@@ -6,14 +6,14 @@
 
 **Advanced Tweet Removal Tool** is a modern, **local-first Chrome extension** for reviewing and selectively removing your X (formerly Twitter) activity: tweets, replies, reposts, and likes. There are **no external servers, no subscriptions, and no data collection**. Every action runs directly inside your browser.
 
-**Current version: `2.0.0`** (see `manifest.json`)
+**Current version: `2.0.1`** (see `manifest.json`)
 
 > **Fork notice:** This project is a fork of [iteratequickly/Tweet-Removal-Tool](https://github.com/iteratequickly/Tweet-Removal-Tool). It extends the original with replies, reposts, likes, keep-last-N-days retention, auto-clean, and a hardened mutation/abort model.
 
 > **Disclaimer:** This project is not affiliated with, endorsed by, or supported by Twitter/X. It operates locally within your browser and mirrors official web requests to assist with manual activity management.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.0.0-1d9bf0)](manifest.json)
+[![Version](https://img.shields.io/badge/Version-2.0.1-1d9bf0)](manifest.json)
 [![Chrome Version](https://img.shields.io/badge/Chrome-88%2B-blue)](https://www.google.com/chrome/)
 [![Platform Support](https://img.shields.io/badge/Platforms-Chrome%2C%20Edge%2C%20Brave%2C%20Opera%2C%20Vivaldi-green)](https://www.google.com/chrome/)
 
@@ -37,7 +37,7 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 - 📅 **Keep last N days:** One-click multi-select for everything older than 7 / 14 / 30 / 90 days (recent items stay kept). Missing/unknown dates are **kept** (fail-safe), not treated as old.  
 - 🔁 **Auto-clean until period:** Keeps loading older pages and deleting/unliking until the keep-last boundary is reached. Stop anytime (Stop / Close abort before the next mutation; mode switches are locked while a run is active). Manual delete never silently escalates into auto-clean.  
 - ✅ **Ack-checked mutations:** Deletes/unlikes/unreposts only count after a real GraphQL success ack (2xx + expected payload key; HTTP 404 is never success).  
-- ❤️ **Likes time axis:** Keep-last prefers like time from timeline `sortIndex` (epoch ms/seconds or Twitter Snowflake); cards label `Liked ·` vs `Tweet date ·`, and auto-clean confirms when tweet-date fallback is in play.  
+- ❤️ **Likes time axis:** X no longer exposes when you liked a post. Keep-last for likes uses the **tweet’s** `created_at` (cards say `Tweet date ·`); auto-clean confirms that clearly.  
 - ⚡ **No API keys:** Works immediately by mirroring official web requests. No developer account or API access is required.
 - 🎯 **User-controlled:** Review each item individually before deletion, unlike blind bulk deletion tools.
 
@@ -61,7 +61,7 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 
 ### Installation
 
-1. **Get the extension (v2.0.0):**
+1. **Get the extension (v2.0.1):**
    - Clone this repository, or use **Code → Download ZIP** on GitHub for the branch you want
    - Extract/keep the folder in a permanent location (do not delete it after loading!)
 
@@ -134,7 +134,7 @@ The tool fetches tweets, replies, reposts, or likes using the same GraphQL API t
 
 <br>
 
-Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id (skipped if that source id is missing). Likes are removed with `UnfavoriteTweet` (success requires a GraphQL `unfavorite_tweet: "Done"` ack). Keep-last for likes prefers like time from timeline order when available; otherwise cards show tweet date. On current X, likes are under [x.com/i/history/likes](https://x.com/i/history/likes). X may keep cached likes/reposts visible for a short time after removal.
+Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id (skipped if that source id is missing). Likes are removed with `UnfavoriteTweet` (success requires a GraphQL `unfavorite_tweet: "Done"` ack). Keep-last for likes uses the **liked tweet’s date** (X’s likes `sortIndex` is not a usable like-time anymore). On current X, likes are under [x.com/i/history/likes](https://x.com/i/history/likes). X may keep cached likes/reposts visible for a short time after removal.
 
 </details>
 
@@ -285,7 +285,7 @@ The `Discovery` class scans inline scripts, then fetches external bundles (each 
 
 <br>
 
-`parseTimeline` walks the GraphQL JSON recursively, counts raw tweet entries before mode filtering, and `normalizeItem` builds vault records. Missing dates stay `timestamp: null` (fail-safe: not treated as older). Likes/reposts prefer entry time from `sortIndex` via `timestampFromSortIndex` (epoch ms/seconds or Snowflake `(n >> 22) + 1288834974657`); otherwise they fall back to tweet `created_at` with honest card labels.
+`parseTimeline` walks the GraphQL JSON recursively, counts raw tweet entries before mode filtering, and `normalizeItem` builds vault records. Missing dates stay `timestamp: null` (fail-safe: not treated as older). **Likes** always use the tweet’s `created_at` (labeled `Tweet date ·`) because likes `sortIndex` is no longer a real like-time. **Reposts** may still prefer entry `sortIndex` via `timestampFromSortIndex` (epoch or Snowflake) when that value looks valid.
 
 </details>
 

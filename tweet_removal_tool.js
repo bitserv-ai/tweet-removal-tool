@@ -1,5 +1,5 @@
 /**
- * Advanced Tweet Removal Tool — v2.0.0
+ * Advanced Tweet Removal Tool — v2.0.1
  *
  * Local-first sidebar for reviewing and removing your own X posts, replies,
  * reposts, and likes. Runs entirely in the signed-in browser session.
@@ -31,6 +31,8 @@
  * abort prefetch before manual batch; sticky included selections; README align.
  * v2.0.0: public release rename + replies/reposts/likes, retention auto-clean, hardened
  * abort/ack/discovery model (cumulative 1.6.x).
+ * v2.0.1: likes keep-last uses tweet created_at only — X likes sortIndex is no longer a
+ * real like-time (counter-like values snowflake-decode to “now” for every row).
  */
 (function () {
     // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
@@ -40,7 +42,7 @@
     // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
-    const VERSION = '2.0.0';
+    const VERSION = '2.0.1';
     const DAY_MS = 24 * 60 * 60 * 1000;
     const ACTION_DELAY_MS = 600;
     const RATE_LIMIT_WAIT_MS = 60_000;
@@ -88,7 +90,7 @@
             actionVerb: 'Unlike',
             actionPast: 'Unliked',
             confirmNoun: 'likes',
-            hint: 'Likes live at x.com/i/history/likes. Keep-last uses like time when timeline sortIndex decodes (epoch or Snowflake); otherwise tweet date (cards say “Tweet date”). Period stays locked until auto-clean finishes.'
+            hint: 'Likes live at x.com/i/history/likes. Keep-last uses the liked tweet’s date (X no longer exposes when you liked). Cards say “Tweet date”. Period stays locked until auto-clean finishes.'
         }
     };
 
@@ -229,9 +231,12 @@
     };
 
     /**
-     * X timeline entry.sortIndex may be epoch-ms, epoch-seconds, or a Twitter Snowflake.
-     * Prefer epoch windows first; Snowflake-scale values (>1e15, outside ms window) decode
-     * via BigInt: (n >> 22) + 1288834974657, then the same plausible ms window.
+     * Timeline entry.sortIndex for some ops (e.g. reposts) may be epoch-ms, epoch-seconds,
+     * or a Twitter Snowflake. Prefer epoch windows first; Snowflake-scale values (>1e15,
+     * outside ms window) decode via BigInt: (n >> 22) + 1288834974657.
+     *
+     * Do NOT use this for Likes: X's likes sortIndex stopped encoding like-time (it often
+     * decrements by 1 and snowflake-decodes to nearly the same “now” for every entry).
      */
     const timestampFromSortIndex = (sortIndex) => {
         if (sortIndex == null || sortIndex === '') return null;
@@ -483,7 +488,9 @@
         } else if (modeKey === 'likes') {
             accept = true;
             kind = 'like';
-            preferEntryTime = true;
+            // X likes timeline sortIndex is no longer a like-time snowflake (often a
+            // near-identical counter). PreferEntryTime would label every row “Liked · now”.
+            preferEntryTime = false;
         }
 
         if (!accept) return null;
@@ -1151,14 +1158,8 @@
                 : '';
             let timeAxisNote = '';
             if (mode.key === 'likes') {
-                const likeItems = [...this.state.vault.values()].filter((i) => i.kind === 'like');
-                const withEntry = likeItems.filter((i) => i.timeSource === 'entry').length;
-                const withTweetDate = likeItems.length - withEntry;
-                if (likeItems.length && withEntry === 0) {
-                    timeAxisNote = '\n\nIMPORTANT: Like time is unavailable from the loaded timeline — keep-last uses TWEET DATE (not when you liked). Fresh likes on old tweets may be removed.';
-                } else if (withTweetDate > 0) {
-                    timeAxisNote = `\n\nNote: ${withTweetDate} like(s) fall back to tweet date (not like time); cards labeled “Tweet date” may be recent likes on older tweets.`;
-                }
+                // X does not expose like-time anymore; retention is always by tweet created_at.
+                timeAxisNote = '\n\nIMPORTANT: Keep-last for likes uses the TWEET DATE (not when you liked). A like from yesterday on an old tweet can still be removed.';
             }
             const ok = confirm(`Auto-clean ${mode.label}: permanently ${mode.actionVerb.toLowerCase()} EVERY ${mode.confirmNoun.replace(/s$/, '')} older than the last ${days} days.\n\nScope: all pages of your timeline (up to ${MAX_AUTO_PAGES} pages), not just the ${this.state.vault.size} currently loaded.${excludedNote}${timeAxisNote}\n\nYou can stop anytime.`);
             if (!ok) return;
@@ -1297,22 +1298,7 @@
             if (deletedLbl) deletedLbl.textContent = mode.actionPast;
             const hint = this.$('trt-retain-hint');
             if (hint && !this.state.isAutoRunning) {
-                if (mode.key === 'likes') {
-                    const likeItems = [...this.state.vault.values()].filter((i) => i.kind === 'like');
-                    const usingTweetDate = likeItems.some((i) => i.timeSource !== 'entry');
-                    const usingLikeTime = likeItems.some((i) => i.timeSource === 'entry');
-                    if (likeItems.length && usingTweetDate && !usingLikeTime) {
-                        hint.textContent = 'Keep-last uses tweet date for likes (like time unavailable from timeline). Period stays locked until auto-clean finishes.';
-                    } else if (likeItems.length && usingTweetDate && usingLikeTime) {
-                        hint.textContent = 'Keep-last prefers like time (epoch/Snowflake sortIndex); some items fall back to tweet date (labeled on cards). Period stays locked until auto-clean finishes.';
-                    } else if (likeItems.length && usingLikeTime) {
-                        hint.textContent = 'Keep-last uses like time from timeline sortIndex (epoch or Snowflake). Period stays locked until auto-clean finishes.';
-                    } else {
-                        hint.textContent = mode.hint || DEFAULT_RETAIN_HINT;
-                    }
-                } else {
-                    hint.textContent = mode.hint || DEFAULT_RETAIN_HINT;
-                }
+                hint.textContent = mode.hint || DEFAULT_RETAIN_HINT;
             }
             this.updateCounters();
         }
