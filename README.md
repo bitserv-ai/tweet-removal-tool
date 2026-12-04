@@ -1,21 +1,24 @@
-# 🐦 Tweet Removal Tool
+# 🐦 Advanced Tweet Removal Tool
 
 <p align="center">
-  <strong>Delete your tweets for free, privately, locally, and on your terms.</strong>
+  <strong>Delete tweets, replies, reposts, and likes for free, privately, locally, and on your terms.</strong>
 </p>
 
-A modern, **local-first Chrome extension** for reviewing and selectively deleting tweets from your X (formerly Twitter) account. There are **no external servers, no subscriptions, and no data collection**. Every action runs directly inside your browser.
+**Advanced Tweet Removal Tool** is a modern, **local-first Chrome extension** for reviewing and selectively removing your X (formerly Twitter) activity: tweets, replies, reposts, and likes. There are **no external servers, no subscriptions, and no data collection**. Every action runs directly inside your browser.
 
-> **Disclaimer:** This project is not affiliated with, endorsed by, or supported by Twitter/X. It operates locally within your browser and mirrors official web requests to assist with manual tweet management.
+**Current version: `2.0.0`** (see `manifest.json`)
+
+> **Fork notice:** This project is a fork of [iteratequickly/Tweet-Removal-Tool](https://github.com/iteratequickly/Tweet-Removal-Tool). It extends the original with replies, reposts, likes, keep-last-N-days retention, auto-clean, and a hardened mutation/abort model.
+
+> **Disclaimer:** This project is not affiliated with, endorsed by, or supported by Twitter/X. It operates locally within your browser and mirrors official web requests to assist with manual activity management.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/iteratequickly/Tweet-Removal-Tool/total.svg?label=Downloads)](https://github.com/iteratequickly/Tweet-Removal-Tool/releases)
-[![GitHub Release](https://img.shields.io/github/v/release/iteratequickly/Tweet-Removal-Tool)](https://github.com/iteratequickly/Tweet-Removal-Tool/releases)
+[![Version](https://img.shields.io/badge/Version-2.0.0-1d9bf0)](manifest.json)
 [![Chrome Version](https://img.shields.io/badge/Chrome-88%2B-blue)](https://www.google.com/chrome/)
 [![Platform Support](https://img.shields.io/badge/Platforms-Chrome%2C%20Edge%2C%20Brave%2C%20Opera%2C%20Vivaldi-green)](https://www.google.com/chrome/)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/iteratequickly/Tweet-Removal-Tool/refs/heads/main/assets/banner.png" alt="Tweet Removal Tool Preview" width="800">
+  <img src="assets/banner.png" alt="Advanced Tweet Removal Tool Preview" width="800">
 </p>
 
 ---
@@ -30,14 +33,19 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 - 🔒 **Privacy first:** Operates entirely within your browser. Login tokens, tweets, and cookies never leave your computer.  
 - 🔑 **No credentials required:** Uses your existing logged-in X session. You never enter your password into the extension.  
 - 🔍 **Selective deletion:** Review tweets in a visual grid and choose exactly what to delete instead of removing everything blindly.  
+- 💬 **Replies, reposts & likes:** Switch between Tweets, Replies, Reposts, and Likes — delete replies, unrepost, or remove likes the same way.  
+- 📅 **Keep last N days:** One-click multi-select for everything older than 7 / 14 / 30 / 90 days (recent items stay kept). Missing/unknown dates are **kept** (fail-safe), not treated as old.  
+- 🔁 **Auto-clean until period:** Keeps loading older pages and deleting/unliking until the keep-last boundary is reached. Stop anytime (Stop / Close abort before the next mutation; mode switches are locked while a run is active). Manual delete never silently escalates into auto-clean.  
+- ✅ **Ack-checked mutations:** Deletes/unlikes/unreposts only count after a real GraphQL success ack (2xx + expected payload key; HTTP 404 is never success).  
+- ❤️ **Likes time axis:** Keep-last prefers like time from timeline `sortIndex` (epoch ms/seconds or Twitter Snowflake); cards label `Liked ·` vs `Tweet date ·`, and auto-clean confirms when tweet-date fallback is in play.  
 - ⚡ **No API keys:** Works immediately by mirroring official web requests. No developer account or API access is required.
-- 🎯 **User-controlled:** Review each tweet individually before deletion, unlike blind bulk deletion tools.
+- 🎯 **User-controlled:** Review each item individually before deletion, unlike blind bulk deletion tools.
 
 ---
 
 ## 🙌 Thank You
 
-Thanks to everyone who's downloaded and used this tool (see the badge above)! It genuinely means a lot to see people finding it useful.
+Thanks to everyone who's used this tool! It genuinely means a lot to see people finding it useful.
 
 If the tool has helped you clean up your X history, consider:
 
@@ -53,10 +61,9 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 
 ### Installation
 
-1. **Download the latest release:**
-   - Visit the [Release Page](https://github.com/iteratequickly/Tweet-Removal-Tool/releases/tag/v1.0)
-   - Download the `Tweet-Removal-Tool-v1.0.zip` file
-   - Extract the ZIP file to a permanent location (do not delete this folder!)
+1. **Get the extension (v2.0.0):**
+   - Clone this repository, or use **Code → Download ZIP** on GitHub for the branch you want
+   - Extract/keep the folder in a permanent location (do not delete it after loading!)
 
 2. **Load into Chrome:**
    - Open Chrome and navigate to `chrome://extensions/`
@@ -68,8 +75,12 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 
 1. Log in to your account at [https://x.com](https://x.com).  
 2. Click the extension icon to launch the sidebar.  
-3. Click **Initialise Search** to fetch your recent activity.  
-4. Review your tweets, select the items you wish to delete, and confirm.  
+3. Choose a content type: **Tweets**, **Replies**, **Reposts**, or **Likes**.  
+4. Click **Initialise Search** to fetch your recent activity.  
+5. Optionally tap **7 / 14 / 30 / 90 days** to select everything older than that window (the last N days stay unselected; unknown dates stay unselected).  
+6. Review the list, adjust the selection if needed, then confirm delete/unlike — or start **Auto-clean** for older pages (Stop anytime).  
+7. Use **Load More** to paginate further — an active retention filter re-applies to newly loaded older items. Items you manually checked that are still inside the keep-last window stay selected (`included`).  
+
 
 ---
 
@@ -110,11 +121,20 @@ Yes! This is open-source software. Review the complete source code in this repos
 ## ❓ Frequently Asked Questions
 
 <details>
-<summary><strong>Why can I only see 40 tweets at a time?</strong></summary>
+<summary><strong>Why can I only see 40 items at a time?</strong></summary>
 
 <br>
 
-The tool fetches tweets using the same GraphQL API that X.com uses, which returns paginated results. Click "Load More" to fetch additional batches. Note that the X API has limitations on how far back you can retrieve tweets in a single session.
+The tool fetches tweets, replies, reposts, or likes using the same GraphQL API that X.com uses, which returns paginated results. Click "Load More" to fetch additional batches via the timeline cursor. Note that the X API has limitations on how far back you can retrieve items in a single session.
+
+</details>
+
+<details>
+<summary><strong>Can I delete replies and remove likes?</strong></summary>
+
+<br>
+
+Yes. Use the **Content Type** switcher to choose Tweets, Replies, Reposts, or Likes. Replies use `DeleteTweet`. Reposts use `DeleteRetweet` against the original tweet id (skipped if that source id is missing). Likes are removed with `UnfavoriteTweet` (success requires a GraphQL `unfavorite_tweet: "Done"` ack). Keep-last for likes prefers like time from timeline order when available; otherwise cards show tweet date. On current X, likes are under [x.com/i/history/likes](https://x.com/i/history/likes). X may keep cached likes/reposts visible for a short time after removal.
 
 </details>
 
@@ -150,7 +170,7 @@ The tool uses multiple fallback methods to detect your handle. If it shows "Unkn
 
 <br>
 
-Yes, the tool works with any account type as long as you are logged in. It only accesses tweets that belong to your authenticated session.
+Yes, the tool works with any account type as long as you are logged in. Tweets and replies are limited to content you authored; likes are limited to items from your own likes timeline.
 
 </details>
 
@@ -171,45 +191,59 @@ Yes, the tool works with any account type as long as you are logged in. It only 
 ```mermaid
 flowchart TD
     Start([Browser Extension Loads]) --> IIFE{Sidebar Already<br/>Exists?}
-    IIFE -->|Yes| Stop([Abort: Prevent Duplicate])
+    IIFE -->|Yes| StopDup([Abort: Prevent Duplicate])
     IIFE -->|No| Init[Initialise TweetRemovalTool]
     
     Init --> Identity[Identity Resolution]
     Identity --> ID1[Cookie: twid to UID]
-    Identity --> ID2[Redux: __INITIAL_STATE__ to Handle]
     Identity --> ID3[DOM: Profile Link to Handle]
     
-    Init --> Discovery[GraphQL Discovery]
+    Init --> Discovery[Discovery class]
     Discovery --> D1[Scan Inline Scripts]
-    Discovery --> D2[Fetch External Bundles]
+    Discovery --> D2[Fetch External Bundles<br/>per-URL timeout]
     D1 --> Extract[Extract Bearer Token<br/>& Operation IDs]
     D2 --> Extract
-    Extract --> Registry[(Endpoint Registry)]
+    Extract --> Registry[(Endpoint Registry<br/>live vs fallback)]
     
     Registry --> UI[Build & Inject Sidebar UI]
     UI --> Ready[System Ready]
     
     Ready --> Fetch[User: Initialise Search]
-    Fetch --> API1[GET UserTweets GraphQL]
-    API1 --> Parse[Recursive JSON Walker]
-    Parse --> Filter{Tweet Owned<br/>by User?}
+    Fetch --> Mode{Content Mode}
+    Mode -->|Tweets| API1[GET UserTweets]
+    Mode -->|Replies| API2[GET UserRepliesTimeline / UserTweetsAndReplies]
+    Mode -->|Reposts| API2b[GET UserRepostsTimeline / UserTweets]
+    Mode -->|Likes| API3[GET Likes]
+    API1 --> Parse[parseTimeline walker]
+    API2 --> Parse
+    API2b --> Parse
+    API3 --> Parse
+    Parse --> Filter{Mode Filter<br/>Tweets / Replies / Reposts / Likes}
     Filter -->|No| Skip[Skip Entry]
     Filter -->|Yes| Store[(Add to Vault Map)]
-    Store --> Render[Render Tweet Cards]
+    Store --> Render[Render Item Cards]
     
     Render --> Select[User: Select Items]
     Select --> Queue[(Update Queue Set)]
     Queue --> Delete[User: Delete Selected]
     
-    Delete --> Confirm{Confirm<br/>Deletion?}
+    Delete --> Confirm{Confirm<br/>Action?}
     Confirm -->|No| Render
-    Confirm -->|Yes| Loop[Sequential Processing]
-    Loop --> API2[POST DeleteTweet Mutation]
-    API2 --> Wait[600ms Rate Limit Delay]
+    Confirm -->|Yes| Loop[processQueue]
+    Loop --> Action{Mode}
+    Action -->|Tweets/Replies| API4[POST DeleteTweet]
+    Action -->|Reposts| API4b[POST DeleteRetweet]
+    Action -->|Likes| API5[POST UnfavoriteTweet]
+    API4 --> Wait[600ms Delay / 429 Backoff]
+    API4b --> Wait
+    API5 --> Wait
     Wait --> Update[Update UI & State]
     Update --> Next{More Items?}
     Next -->|Yes| Loop
     Next -->|No| Done([Batch Complete])
+    
+    Loop -.-> AbortPath[Stop / Close / runToken abort]
+    AbortPath -.-> Done
     
     style Init fill:#1d9bf0,color:#fff
     style Discovery fill:#00ba7c,color:#fff
@@ -224,13 +258,7 @@ flowchart TD
 
 <br>
 
-The tool runs inside an **IIFE (Immediately Invoked Function Expression)** to prevent variable pollution and avoid conflicts with the code on X.com.
-```javascript
-(function() {
-    // Prevent multiple instances of the sidebar from being added
-    if (document.getElementById('trt-sidebar')) return;
-})();
-```
+The content script is an IIFE that installs a single `window.__TRT__` instance. Re-injection destroys a prior live instance when possible; if an orphaned sidebar DOM node remains without a reachable controller, injection bails so two UIs cannot fight over the same tab.
 
 </details>
 
@@ -239,30 +267,7 @@ The tool runs inside an **IIFE (Immediately Invoked Function Expression)** to pr
 
 <br>
 
-Three-tier fallback system from the `resolveIdentity()` method:
-```javascript
-resolveIdentity() {
-    let uid = document.cookie.match(/twid=u%3D(\d+)/)?.[1];
-    let handle = "Unknown";
-    try {
-        // Check X's internal state object first
-        if (window.__INITIAL_STATE__?.session?.user_id === uid) {
-            const entities = window.__INITIAL_STATE__.entities?.users?.entities;
-            if (entities && entities[uid]) {
-                handle = entities[uid].screen_name;
-            }
-        }
-        // Fallback: Scrape from the UI sidebar profile link
-        if (handle === "Unknown") {
-            const profileLink = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-            if (profileLink) {
-                handle = profileLink.getAttribute('href').replace('/', '');
-            }
-        }
-    } catch (e) { console.warn("TRT Identity Resolve Error:", e); }
-    return { uid, handle };
-}
-```
+`resolveIdentity()` reads `twid` → uid. The screen name comes from the profile DOM link (`AppTabBar_Profile_Link`); an optional read of `window.__INITIAL_STATE__` exists but is usually unavailable in the content-script isolated world, so the DOM path is what users see. `start()` always re-resolves uid/handle/csrf. Mutations call `assertIdentity()` so a missing or switched `twid` aborts the run.
 
 </details>
 
@@ -271,104 +276,16 @@ resolveIdentity() {
 
 <br>
 
-The `GraphQLEndpointResolution` class extracts endpoints from the JavaScript on X.com:
-```javascript
-class GraphQLEndpointResolution {
-    constructor() {
-        this.registry = new Map();
-        this.bearer = null;
-        this.patterns = {
-            // Regex to find the hardcoded Bearer token in X's source code
-            bearer: /"Bearer\s([a-zA-Z0-9%._-]+)"/,
-            // Regex to find GraphQL operation definitions (ID + Name)
-            operation: /queryId:"([a-zA-Z0-9_-]+)",operationName:"([a-zA-Z0-9_-]+)"/g
-        };
-    }
-
-    async discover() {
-        const scripts = Array.from(document.querySelectorAll('script'));
-        const external = scripts.filter(s => s.src).map(s => s.src);
-        const inline = scripts.filter(s => !s.src).map(s => s.textContent);
-
-        // Scan inline scripts first (faster)
-        inline.forEach(text => this.scanText(text));
-
-        // Prioritise the 'main' bundle where endpoints are usually defined
-        const sortedExternal = external.sort((a, b) => a.includes('main.') ? -1 : 0);
-
-        for (const url of sortedExternal) {
-            // Exit early if we found our key endpoints and token
-            if (this.registry.has('DeleteTweet') && this.registry.has('UserTweets') && this.bearer) break;
-            try {
-                const response = await fetch(url);
-                const text = await response.text();
-                this.scanText(text);
-            } catch (e) { /* Silent fail for cross-origin or network issues */ }
-        }
-        return { bearer: this.bearer, endpoints: Object.fromEntries(this.registry) };
-    }
-}
-```
-
-The `scanText` method extracts tokens and operations:
-```javascript
-scanText(text) {
-    if (!this.bearer) {
-        const bMatch = text.match(this.patterns.bearer);
-        if (bMatch) this.bearer = `Bearer ${bMatch[1]}`;
-    }
-    let match;
-    this.patterns.operation.lastIndex = 0; // Reset regex state
-    while ((match = this.patterns.operation.exec(text)) !== null) {
-        this.registry.set(match[2], {
-            queryId: match[1],
-            endpoint: `/i/api/graphql/${match[1]}/${match[2]}`
-        });
-    }
-}
-```
+The `Discovery` class scans inline scripts, then fetches external bundles (each with a short AbortSignal timeout). It extracts Bearer + `queryId`/`operationName` pairs into a registry marked `discovered` vs `fallback`. Provenance reports only non-fallback ops as live; `ready()` ignores fallbacks so a retry cannot claim “Security Verified” on stale IDs. Hardcoded `FALLBACK_OPS` fill gaps after the live scan.
 
 </details>
 
 <details>
-<summary><strong>4. Recursive JSON Traversal</strong></summary>
+<summary><strong>4. Timeline parsing</strong></summary>
 
 <br>
 
-The `parseResponse` method uses a recursive, schema-agnostic walker to navigate X's volatile GraphQL structures:
-```javascript
-parseResponse(obj) {
-    const walker = (o) => {
-        if (!o || typeof o !== 'object') return;
-
-        // Identification logic for a tweet entry
-        if (o.entryId && o.content?.itemContent?.tweet_results?.result) {
-            const result = o.content.itemContent.tweet_results.result;
-            // Handle 'legacy' nested structure or direct result
-            const tweetData = result.legacy || result;
-            const userId = tweetData.user_id_str || result.core?.user_results?.result?.rest_id;
-            const tweetId = result.rest_id || result.id_str;
-
-            // Verify ownership: only add if the tweet belongs to the authenticated user
-            if (tweetId && tweetData.full_text && userId === this.auth.uid) {
-                this.state.vault.set(tweetId, {
-                    id: tweetId,
-                    text: tweetData.full_text,
-                    date: tweetData.created_at,
-                    timestamp: tweetData.created_at ? new Date(tweetData.created_at).getTime() : 0
-                });
-            }
-            return;
-        }
-
-        // Recurse into all keys
-        Object.keys(o).forEach(k => walker(o[k]));
-    };
-    
-    walker(obj);
-    this.renderList();
-}
-```
+`parseTimeline` walks the GraphQL JSON recursively, counts raw tweet entries before mode filtering, and `normalizeItem` builds vault records. Missing dates stay `timestamp: null` (fail-safe: not treated as older). Likes/reposts prefer entry time from `sortIndex` via `timestampFromSortIndex` (epoch ms/seconds or Snowflake `(n >> 22) + 1288834974657`); otherwise they fall back to tweet `created_at` with honest card labels.
 
 </details>
 
@@ -377,66 +294,30 @@ parseResponse(obj) {
 
 <br>
 
-From the `TweetRemovalTool` constructor:
-```javascript
-// Application state
-this.state = { 
-    vault: new Map(),     // Retrieved tweets (ID to Data)
-    queue: new Set(),     // IDs selected for deletion
-    deleted: new Set(),   // IDs successfully deleted
-    isFetching: false     // Guard against concurrent fetch calls
-};
-```
+Core sets/maps on `TweetRemovalTool.state` (v1.6+):
+
+- `vault` — loaded items (ID → data)
+- `queue` — IDs selected for the next mutation batch
+- `excluded` — manually unchecked IDs (survives retention rebuilds)
+- `included` — manually checked kept/newer IDs under retention (sticky across Load More / prefetch)
+- `deleted` / `skipped` — successful acks vs hard skips (deleted IDs are not re-ingested)
+- `retainDays` — sticky keep-last window until cleared or search reset
+- Run token (`runId` + `AbortController`) — single active fetch/mutation generation per tab
 
 </details>
 
 <details>
-<summary><strong>6. Rate-Limited Deletion Engine</strong></summary>
+<summary><strong>6. Mutation engine (ack-checked, abortable)</strong></summary>
 
 <br>
 
-The `executeDeletion` method processes deletions sequentially:
-```javascript
-async executeDeletion() {
-    const target = this.auth.endpoints['DeleteTweet'];
-    if (!target) return this.log("<span class='trt-error-text'>Delete Endpoint Missing</span>");
-    
-    // Final user confirmation
-    if (!confirm(`Confirm: Delete ${this.state.queue.size} posts permanently?`)) return;
-    
-    for (let id of Array.from(this.state.queue)) {
-        this.log(`Executing deletion: ${id}...`);
-        try {
-            const r = await fetch(`https://x.com${target.endpoint}`, {
-                method: 'POST',
-                headers: { 
-                    "authorization": this.auth.bearer, 
-                    "x-csrf-token": this.auth.csrf, 
-                    "content-type": "application/json" 
-                },
-                body: JSON.stringify({ 
-                    variables: { tweet_id: id, dark_request: false }, 
-                    queryId: target.queryId 
-                })
-            });
-            
-            if (r.ok) {
-                this.state.deleted.add(id);
-                this.state.vault.delete(id);
-                this.state.queue.delete(id);
-                // Remove the card from UI immediately
-                document.getElementById(`card-${id}`)?.remove();
-                this.updateCounters();
-            }
-        } catch (e) {
-            console.error("Deletion Error:", e);
-        }
-        // Rate-limiting safety: 600ms delay between operations
-        await new Promise(res => setTimeout(res, 600));
-    }
-    this.log("Batch Complete");
-}
-```
+v1.6+ no longer treats bare `response.ok` as success. Manual delete and auto-clean share one `processQueue` path that:
+
+- Requires explicit confirm (manual selection only; auto-clean has its own multi-page confirm — no silent escalation).
+- Aborts on Stop / Close via a run token + `AbortController` before the next mutation; mode switches are locked while a run is active (Stop first).
+- Counts success only when HTTP is 2xx, GraphQL has no `errors`, and the op-specific ack key is present (`delete_tweet` / `unretweet` / `unfavorite_tweet: "Done"`). HTTP 404 is never success.
+- Skips `DeleteRetweet` when `sourceTweetId` is missing (never sends the wrapper id as `source_tweet_id`).
+- Uses `location.origin` (`https://x.com` or `https://twitter.com`) for API requests, with ~600ms spacing and rate-limit backoff on mutations and timeline GETs.
 
 </details>
 
@@ -445,18 +326,7 @@ async executeDeletion() {
 
 <br>
 
-From the constructor, authentication state is built from the session:
-```javascript
-// Authentication state extracted from current session
-this.auth = {
-    bearer: null,
-    // Reuse CSRF token from cookies (required for POST requests)
-    csrf: document.cookie.match(/ct0=([^;]+)/)?.[1],
-    uid: identity.uid,
-    handle: identity.handle,
-    endpoints: {}
-};
-```
+Authentication reuses the signed-in X session: Bearer from discovery, `ct0` CSRF (refreshed before requests), `twid` → uid, and the handle from identity resolution. Nothing is persisted outside the open sidebar.
 
 </details>
 

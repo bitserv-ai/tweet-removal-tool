@@ -1,10 +1,9 @@
 {
     "manifest_version": 3,
-    "name": "TweetRemovalTool",
-    "version": "1.0",
-    "description": "Advanced cleanup tool for social timelines.",
+    "name": "Advanced Tweet Removal Tool",
+    "version": "2.0.0",
+    "description": "Review and remove your X tweets, replies, reposts, and likes locally in the browser.",
     "permissions": [
-        "storage",
         "activeTab",
         "scripting"
     ],
@@ -13,7 +12,7 @@
         "https://twitter.com/*"
     ],
     "action": {
-        "default_title": "Open TweetRemovalTool"
+        "default_title": "Open Advanced Tweet Removal Tool"
     },
     "background": {
         "service_worker": "background.js"
