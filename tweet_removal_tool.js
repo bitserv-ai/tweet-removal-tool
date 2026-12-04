@@ -1,8 +1,8 @@
 /**
- * TweetRemovalTool — v1.2
+ * TweetRemovalTool — v1.3
  *
  * A user-assisted, browser-based utility for reviewing and managing
- * posts, replies, and likes from the currently authenticated Twitter/X account.
+ * posts, replies, reposts, and likes from the currently authenticated Twitter/X account.
  *
  * ARCHITECTURE OVERVIEW
  * - Operates entirely within the active browser session (no external services).
@@ -38,7 +38,7 @@
         tweets: {
             key: 'tweets',
             label: 'Tweets',
-            fetchOp: 'UserTweets',
+            fetchOps: ['UserTweets'],
             actionOp: 'DeleteTweet',
             actionVerb: 'Delete',
             actionPast: 'Deleted',
@@ -47,16 +47,26 @@
         replies: {
             key: 'replies',
             label: 'Replies',
-            fetchOp: 'UserTweetsAndReplies',
+            // Prefer dedicated replies timeline; fall back to combined timeline
+            fetchOps: ['UserRepliesTimeline', 'UserTweetsAndReplies'],
             actionOp: 'DeleteTweet',
             actionVerb: 'Delete',
             actionPast: 'Deleted',
             confirmNoun: 'replies'
         },
+        reposts: {
+            key: 'reposts',
+            label: 'Reposts',
+            fetchOps: ['UserRepostsTimeline', 'UserTweets'],
+            actionOp: 'DeleteRetweet',
+            actionVerb: 'Unrepost',
+            actionPast: 'Unreposted',
+            confirmNoun: 'reposts'
+        },
         likes: {
             key: 'likes',
             label: 'Likes',
-            fetchOp: 'Likes',
+            fetchOps: ['Likes'],
             actionOp: 'UnfavoriteTweet',
             actionVerb: 'Unlike',
             actionPast: 'Unliked',
@@ -64,7 +74,17 @@
         }
     };
 
-    const REQUIRED_OPS = ['UserTweets', 'UserTweetsAndReplies', 'Likes', 'DeleteTweet', 'UnfavoriteTweet'];
+    // Soft fallbacks when live bundle discovery misses an operation (IDs rotate; discovery wins)
+    const FALLBACK_OPS = {
+        UserRepliesTimeline: { queryId: 'fpl-c0_APDI3nZ1CeeBMbg' },
+        UserTweetsAndReplies: { queryId: 'FmuxExUC21Xn_C2NwtX5sQ' },
+        UserRepostsTimeline: { queryId: 'bWzOK-jDN4SYVcF6AQ22Qw' },
+        DeleteRetweet: { queryId: 'ZyZigVsNiFO6v1dEks1eWg' }
+    };
+
+    const REQUIRED_OPS = ['UserTweets', 'Likes', 'DeleteTweet', 'UnfavoriteTweet', 'DeleteRetweet'];
+    const OPTIONAL_REPLY_OPS = ['UserRepliesTimeline', 'UserTweetsAndReplies'];
+    const OPTIONAL_REPOST_OPS = ['UserRepostsTimeline'];
 
     // UI Definition: Contains the CSS and HTML structure for the sidebar
     const HTML_TEMPLATE = `
@@ -87,8 +107,8 @@
         .trt-input-group { margin: 16px 0; }
         .trt-label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 8px; color: #71767b; }
         .trt-input { width: 100%; padding: 12px; background: #16181c; border: 1px solid #2f3336; border-radius: 8px; color: #fff; font-size: 14px; box-sizing: border-box; }
-        .trt-mode-row { display: flex; gap: 6px; }
-        .trt-mode-btn { flex: 1; padding: 10px 8px; border-radius: 8px; border: 1px solid #536471; background: transparent; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; transition: 0.2s; }
+        .trt-mode-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .trt-mode-btn { padding: 10px 8px; border-radius: 8px; border: 1px solid #536471; background: transparent; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; transition: 0.2s; }
         .trt-mode-btn:hover { border-color: #1d9bf0; color: #1d9bf0; }
         .trt-mode-btn.active { background: #1d9bf0; border-color: #1d9bf0; color: #fff; }
         .trt-retain-hint { font-size: 11px; color: #71767b; margin: -4px 0 8px; line-height: 1.4; }
@@ -109,6 +129,7 @@
         .trt-type-badge { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; padding: 3px 6px; border-radius: 4px; margin-left: 6px; }
         .trt-type-reply { background: rgba(29,155,240,0.15); color: #1d9bf0; border: 1px solid rgba(29,155,240,0.35); }
         .trt-type-like { background: rgba(249,24,128,0.15); color: #f91880; border: 1px solid rgba(249,24,128,0.35); }
+        .trt-type-repost { background: rgba(0,186,124,0.15); color: #00ba7c; border: 1px solid rgba(0,186,124,0.35); }
         .trt-type-tweet { background: rgba(113,118,123,0.2); color: #cfd9de; border: 1px solid #38444d; }
         .trt-checkbox { width: 18px; height: 18px; cursor: pointer; accent-color: #1d9bf0; }
         .trt-card-date-container { margin-bottom: 8px; }
@@ -146,6 +167,7 @@
                     <div class="trt-mode-row" id="trt-mode-row">
                         <button type="button" class="trt-mode-btn active" data-mode="tweets">Tweets</button>
                         <button type="button" class="trt-mode-btn" data-mode="replies">Replies</button>
+                        <button type="button" class="trt-mode-btn" data-mode="reposts">Reposts</button>
                         <button type="button" class="trt-mode-btn" data-mode="likes">Likes</button>
                     </div>
                 </div>
@@ -159,6 +181,7 @@
                         <div class="trt-mode-row" id="trt-mode-row-list">
                             <button type="button" class="trt-mode-btn active" data-mode="tweets">Tweets</button>
                             <button type="button" class="trt-mode-btn" data-mode="replies">Replies</button>
+                            <button type="button" class="trt-mode-btn" data-mode="reposts">Reposts</button>
                             <button type="button" class="trt-mode-btn" data-mode="likes">Likes</button>
                         </div>
                     </div>
@@ -205,13 +228,19 @@
             this.patterns = {
                 // Regex to find the hardcoded Bearer token in X's source code
                 bearer: /"Bearer\s([a-zA-Z0-9%._-]+)"/,
-                // Regex to find GraphQL operation definitions (ID + Name)
-                operation: /queryId:"([a-zA-Z0-9_-]+)",operationName:"([a-zA-Z0-9_-]+)"/g
+                // queryId before operationName (common in X bundles)
+                operation: /queryId\s*:\s*"([a-zA-Z0-9_-]+)"\s*,\s*operationName\s*:\s*"([a-zA-Z0-9_-]+)"/g,
+                // operationName before queryId (alternate bundle shape)
+                operationAlt: /operationName\s*:\s*"([a-zA-Z0-9_-]+)"\s*,\s*queryId\s*:\s*"([a-zA-Z0-9_-]+)"/g
             };
         }
 
+        hasReplySource() {
+            return OPTIONAL_REPLY_OPS.some(op => this.registry.has(op));
+        }
+
         hasRequiredOps() {
-            return REQUIRED_OPS.every(op => this.registry.has(op)) && !!this.bearer;
+            return REQUIRED_OPS.every(op => this.registry.has(op)) && this.hasReplySource() && !!this.bearer;
         }
 
         /**
@@ -254,12 +283,27 @@
                 if (bMatch) this.bearer = `Bearer ${bMatch[1]}`;
             }
             let match;
-            this.patterns.operation.lastIndex = 0; // Reset regex state
+            this.patterns.operation.lastIndex = 0;
             while ((match = this.patterns.operation.exec(text)) !== null) {
-                this.registry.set(match[2], {
-                    queryId: match[1],
-                    endpoint: `/i/api/graphql/${match[1]}/${match[2]}`
-                });
+                this.registerOp(match[2], match[1]);
+            }
+            this.patterns.operationAlt.lastIndex = 0;
+            while ((match = this.patterns.operationAlt.exec(text)) !== null) {
+                this.registerOp(match[1], match[2]);
+            }
+        }
+
+        registerOp(name, queryId) {
+            if (!name || !queryId) return;
+            this.registry.set(name, {
+                queryId,
+                endpoint: `/i/api/graphql/${queryId}/${name}`
+            });
+        }
+
+        applyFallbacks() {
+            for (const [name, meta] of Object.entries(FALLBACK_OPS)) {
+                if (!this.registry.has(name)) this.registerOp(name, meta.queryId);
             }
         }
     }
@@ -283,10 +327,52 @@
                 endpoints: {}
             };
 
-            // Standard feature flags used by the X web client for GraphQL queries
+            // Feature flags aligned with current X timeline GraphQL ops
             this.apiConfig = {
-                features: {"rweb_video_screen_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":false,"rweb_tipjar_consumption_enabled":true,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"responsive_web_jetfuel_frame":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":false,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"tweet_awards_web_tipping_enabled":false,"responsive_web_grok_show_grok_translated_post":false,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"creator_subscriptions_quote_tweet_preview_enabled":false,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":false,"responsive_web_enhance_cards_enabled":false},
-                fieldToggles: {"withArticlePlainText":false}
+                features: {
+                    "rweb_video_screen_enabled": false,
+                    "rweb_cashtags_enabled": true,
+                    "profile_label_improvements_pcf_label_in_post_enabled": true,
+                    "responsive_web_profile_redirect_enabled": true,
+                    "rweb_tipjar_consumption_enabled": false,
+                    "verified_phone_label_enabled": false,
+                    "creator_subscriptions_tweet_preview_api_enabled": true,
+                    "responsive_web_graphql_timeline_navigation_enabled": true,
+                    "premium_content_api_read_enabled": false,
+                    "communities_web_enable_tweet_community_results_fetch": true,
+                    "c9s_tweet_anatomy_moderator_badge_enabled": true,
+                    "responsive_web_grok_analyze_button_fetch_trends_enabled": false,
+                    "responsive_web_grok_analyze_post_followups_enabled": true,
+                    "rweb_cashtags_composer_attachment_enabled": true,
+                    "responsive_web_jetfuel_frame": true,
+                    "rweb_sports_post_context_enabled": true,
+                    "x_elections_post_context_enabled": true,
+                    "responsive_web_grok_share_attachment_enabled": true,
+                    "responsive_web_grok_annotations_enabled": true,
+                    "articles_preview_enabled": true,
+                    "responsive_web_edit_tweet_api_enabled": true,
+                    "rweb_conversational_replies_downvote_enabled": false,
+                    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": true,
+                    "view_counts_everywhere_api_enabled": true,
+                    "longform_notetweets_consumption_enabled": true,
+                    "responsive_web_twitter_article_tweet_consumption_enabled": true,
+                    "content_disclosure_indicator_enabled": true,
+                    "content_disclosure_ai_generated_indicator_enabled": true,
+                    "responsive_web_grok_show_grok_translated_post": true,
+                    "responsive_web_grok_analysis_button_from_backend": true,
+                    "post_ctas_fetch_enabled": true,
+                    "freedom_of_speech_not_reach_fetch_enabled": true,
+                    "standardized_nudges_misinfo": true,
+                    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": true,
+                    "longform_notetweets_rich_text_read_enabled": true,
+                    "longform_notetweets_inline_media_enabled": false,
+                    "responsive_web_nested_quote_preview_enabled": true,
+                    "responsive_web_grok_image_annotation_enabled": true,
+                    "responsive_web_grok_imagine_annotation_enabled": true,
+                    "responsive_web_grok_community_note_auto_translation_is_enabled": true,
+                    "responsive_web_enhance_cards_enabled": false
+                },
+                fieldToggles: { "withArticlePlainText": false }
             };
 
             // Application state
@@ -343,17 +429,21 @@
             this.buildUI();
             this.log("Analysing Registry...");
             const disc = await this.discovery.discover();
-            this.auth.bearer = disc.bearer;
-            this.auth.endpoints = disc.endpoints;
+            this.discovery.applyFallbacks();
+            this.auth.bearer = disc.bearer || this.discovery.bearer;
+            this.auth.endpoints = Object.fromEntries(this.discovery.registry);
 
             const missing = REQUIRED_OPS.filter(op => !this.auth.endpoints[op]);
-            if (this.auth.bearer && missing.length === 0) {
+            const hasReplies = OPTIONAL_REPLY_OPS.some(op => this.auth.endpoints[op]);
+            if (this.auth.bearer && missing.length === 0 && hasReplies) {
                 this.log("Security Verified");
                 this.get('trt-uid').value = this.auth.uid || "Not Detected";
                 this.get('trt-handle').value = this.auth.handle !== "Unknown" ? `@${this.auth.handle}` : "Unknown (Using UID)";
                 this.syncModeUI();
             } else {
-                const detail = missing.length ? ` Missing: ${missing.join(', ')}` : '';
+                const gaps = [...missing];
+                if (!hasReplies) gaps.push('UserRepliesTimeline|UserTweetsAndReplies');
+                const detail = gaps.length ? ` Missing: ${gaps.join(', ')}` : '';
                 this.log(`<span class='trt-error-text'>Registry Error: Incomplete Discovery.${detail}</span>`);
             }
         }
@@ -523,13 +613,14 @@
                 userId: this.auth.uid,
                 count: 40,
                 includePromotedContent: false,
-                withVoice: true
+                withVoice: true,
+                withV2Timeline: true
             };
 
             if (this.state.mode === 'tweets') {
                 variables.includePromotedContent = true;
                 variables.withQuickPromoteEligibilityTweetFields = true;
-            } else if (this.state.mode === 'replies') {
+            } else if (this.state.mode === 'replies' || this.state.mode === 'reposts') {
                 variables.withCommunity = true;
             }
 
@@ -540,17 +631,39 @@
             return variables;
         }
 
+        resolveFetchTargets(mode) {
+            return (mode.fetchOps || [])
+                .map(name => {
+                    const ep = this.auth.endpoints[name];
+                    return ep ? { name, ...ep } : null;
+                })
+                .filter(Boolean);
+        }
+
+        buildAuthHeaders({ contentType = false } = {}) {
+            const headers = {
+                "authorization": this.auth.bearer,
+                "x-csrf-token": this.auth.csrf,
+                "x-twitter-active-user": "yes",
+                "x-twitter-auth-type": "OAuth2Session",
+                "x-twitter-client-language": "en"
+            };
+            if (contentType) headers["content-type"] = "application/json";
+            return headers;
+        }
+
         /**
-         * Fetches tweets, replies, or likes using the resolved GraphQL endpoint.
+         * Fetches tweets, replies, reposts, or likes using resolved GraphQL endpoints.
+         * Tries each mode fetchOp in order until one succeeds.
          */
         async fetchItems({ reset = false } = {}) {
             if (this.state.isFetching || !this.auth.bearer || !this.auth.uid) return;
 
             const modeKey = this.state.mode;
             const mode = MODES[modeKey];
-            const target = this.auth.endpoints[mode.fetchOp];
-            if (!target) {
-                return this.log(`<span class='trt-error-text'>${mode.fetchOp} Endpoint Missing</span>`);
+            const targets = this.resolveFetchTargets(mode);
+            if (!targets.length) {
+                return this.log(`<span class='trt-error-text'>${(mode.fetchOps || []).join('/')} Endpoint Missing</span>`);
             }
 
             if (reset) {
@@ -564,34 +677,49 @@
             this.log(`Scanning ${mode.label} for @${this.auth.handle}...`);
 
             const variables = this.buildVariables(true);
-            const url = `https://x.com${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(this.apiConfig.features))}&fieldToggles=${encodeURIComponent(JSON.stringify(this.apiConfig.fieldToggles))}`;
+            let lastError = null;
+            let succeeded = false;
 
             try {
-                const r = await fetch(url, { 
-                    headers: { 
-                        "authorization": this.auth.bearer, 
-                        "x-csrf-token": this.auth.csrf, 
-                        "x-twitter-active-user": "yes",
-                        "x-twitter-auth-type": "OAuth2Session",
-                        "content-type": "application/json"
-                    },
-                    credentials: "include"
-                });
-                // Mode switch / newer fetch abandoned this request
-                if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
-                if (!r.ok) throw new Error(`HTTP ${r.status}`);
-                const data = await r.json();
-                if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
-                const before = this.state.vault.size;
-                this.parseResponse(data, modeKey);
-                const added = this.state.vault.size - before;
-                this.log(added > 0 ? `Scan Complete (+${added})` : "Scan Complete (no new items)");
-            } catch (e) { 
-                if (requestId !== this.state.fetchSeq) return;
-                console.error("TRT Fetch Error:", e);
-                this.log("<span class='trt-error-text'>Fetch Failed</span>"); 
-            } finally { 
-                if (requestId === this.state.fetchSeq) this.state.isFetching = false; 
+                for (const target of targets) {
+                    if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
+                    const url = `https://x.com${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(this.apiConfig.features))}&fieldToggles=${encodeURIComponent(JSON.stringify(this.apiConfig.fieldToggles))}`;
+                    try {
+                        const r = await fetch(url, {
+                            headers: this.buildAuthHeaders({ contentType: true }),
+                            credentials: "include"
+                        });
+                        if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
+                        if (!r.ok) {
+                            lastError = new Error(`${target.name} HTTP ${r.status}`);
+                            console.warn("TRT Fetch non-OK:", target.name, r.status);
+                            continue;
+                        }
+                        const data = await r.json();
+                        if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) return;
+                        if (data?.errors?.length) {
+                            lastError = new Error(`${target.name}: ${data.errors[0].message || 'GraphQL error'}`);
+                            console.warn("TRT GraphQL errors:", target.name, data.errors);
+                            continue;
+                        }
+                        const before = this.state.vault.size;
+                        this.parseResponse(data, modeKey);
+                        const added = this.state.vault.size - before;
+                        this.log(added > 0 ? `Scan Complete via ${target.name} (+${added})` : `Scan Complete via ${target.name} (no new items)`);
+                        succeeded = true;
+                        break;
+                    } catch (inner) {
+                        lastError = inner;
+                        console.warn("TRT Fetch attempt failed:", target.name, inner);
+                    }
+                }
+
+                if (!succeeded) {
+                    const detail = lastError?.message ? ` (${lastError.message})` : '';
+                    this.log(`<span class='trt-error-text'>Fetch Failed${detail}</span>`);
+                }
+            } finally {
+                if (requestId === this.state.fetchSeq) this.state.isFetching = false;
             }
         }
 
@@ -637,31 +765,57 @@
             // Self-thread continuations reply to the same account; keep them under Tweets
             const isSelfReply = isReply && tweetData.in_reply_to_user_id_str === this.auth.uid;
             const isExternalReply = isReply && !isSelfReply;
+            const retweetWrapped = tweetData.retweeted_status_result?.result
+                || tweetData.retweeted_status
+                || null;
+            const retweetSource = this.unwrapTweetResult(retweetWrapped);
+            const isRetweet = !!(retweetSource || tweetData.retweeted_status_id_str);
+            const sourceTweetId = retweetSource?.rest_id
+                || retweetSource?.legacy?.id_str
+                || tweetData.retweeted_status_id_str
+                || null;
             const author = this.extractAuthorHandle(result, tweetData);
 
             if (!tweetId || !fullText) return false;
 
             let accept = false;
+            let vaultSourceId = null;
             if (mode.key === 'tweets') {
-                // Posts tab: originals + own self-thread replies (not replies to others)
-                accept = userId === this.auth.uid && !isExternalReply;
+                // Posts tab: originals + own self-thread replies (not replies to others / not reposts)
+                accept = userId === this.auth.uid && !isExternalReply && !isRetweet;
             } else if (mode.key === 'replies') {
                 // Replies tab: only replies directed at other accounts
-                accept = userId === this.auth.uid && isExternalReply;
+                accept = userId === this.auth.uid && isExternalReply && !isRetweet;
+            } else if (mode.key === 'reposts') {
+                if (isRetweet && sourceTweetId && userId === this.auth.uid) {
+                    // UserTweets-shaped retweet wrapper
+                    accept = true;
+                    vaultSourceId = sourceTweetId;
+                } else if (!isRetweet) {
+                    // UserRepostsTimeline often returns the original tweet itself
+                    accept = true;
+                    vaultSourceId = tweetId;
+                }
             } else if (mode.key === 'likes') {
                 accept = true;
             }
 
             if (!accept) return false;
 
+            let kind = 'tweet';
+            if (mode.key === 'likes') kind = 'like';
+            else if (mode.key === 'reposts') kind = 'repost';
+            else if (isExternalReply) kind = 'reply';
+
             this.state.vault.set(tweetId, {
                 id: tweetId,
                 text: fullText,
                 date: tweetData.created_at,
                 timestamp: tweetData.created_at ? new Date(tweetData.created_at).getTime() : 0,
-                kind: mode.key === 'likes' ? 'like' : (isExternalReply ? 'reply' : 'tweet'),
-                author: author,
-                replyTo: tweetData.in_reply_to_screen_name || null
+                kind,
+                author,
+                replyTo: tweetData.in_reply_to_screen_name || null,
+                sourceTweetId: vaultSourceId
             });
             return true;
         }
@@ -721,9 +875,13 @@
                 ? `${dateObj.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }).toUpperCase()} · ${dateObj.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}`
                 : 'Unknown Date';
 
-                const typeClass = item.kind === 'like' ? 'trt-type-like' : (item.kind === 'reply' ? 'trt-type-reply' : 'trt-type-tweet');
-                const typeLabel = item.kind === 'like' ? 'Like' : (item.kind === 'reply' ? 'Reply' : 'Tweet');
-                const authorLine = item.kind === 'like' && item.author
+                const typeClass = item.kind === 'like' ? 'trt-type-like'
+                    : (item.kind === 'reply' ? 'trt-type-reply'
+                    : (item.kind === 'repost' ? 'trt-type-repost' : 'trt-type-tweet'));
+                const typeLabel = item.kind === 'like' ? 'Like'
+                    : (item.kind === 'reply' ? 'Reply'
+                    : (item.kind === 'repost' ? 'Repost' : 'Tweet'));
+                const authorLine = (item.kind === 'like' || item.kind === 'repost') && item.author
                     ? `<div class="trt-card-author">@${item.author}</div>`
                     : (item.kind === 'reply' && item.replyTo
                         ? `<div class="trt-card-author">Replying to @${item.replyTo}</div>`
@@ -841,6 +999,19 @@
             this.updateCounters();
             
             for (let id of Array.from(this.state.queue)) {
+                const item = this.state.vault.get(id);
+                let variables;
+                if (mode.actionOp === 'DeleteRetweet') {
+                    const sourceId = item?.sourceTweetId || id;
+                    if (!sourceId) {
+                        console.error(`Skipping repost ${id}: missing source_tweet_id`);
+                        continue;
+                    }
+                    variables = { source_tweet_id: sourceId, dark_request: false };
+                } else {
+                    variables = { tweet_id: id, dark_request: false };
+                }
+
                 let completed = false;
                 let attempts = 0;
 
@@ -850,17 +1021,11 @@
                     try {
                         const r = await fetch(`https://x.com${target.endpoint}`, {
                             method: 'POST',
-                            headers: { 
-                                "authorization": this.auth.bearer, 
-                                "x-csrf-token": this.auth.csrf, 
-                                "content-type": "application/json",
-                                "x-twitter-active-user": "yes",
-                                "x-twitter-auth-type": "OAuth2Session"
-                            },
+                            headers: this.buildAuthHeaders({ contentType: true }),
                             credentials: "include",
-                            body: JSON.stringify({ 
-                                variables: { tweet_id: id, dark_request: false }, 
-                                queryId: target.queryId 
+                            body: JSON.stringify({
+                                variables,
+                                queryId: target.queryId
                             })
                         });
                         

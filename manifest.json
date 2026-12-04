@@ -1,8 +1,8 @@
 {
     "manifest_version": 3,
     "name": "TweetRemovalTool",
-    "version": "1.2",
-    "description": "Advanced cleanup tool for tweets, replies, and likes.",
+    "version": "1.3",
+    "description": "Advanced cleanup tool for tweets, replies, reposts, and likes.",
     "permissions": [
         "storage",
         "activeTab",
