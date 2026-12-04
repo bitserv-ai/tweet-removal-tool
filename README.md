@@ -45,7 +45,7 @@ Most tweet deletion services are either **paid**, **server-based**, or **all-or-
 
 ## 🙌 Thank You
 
-Thanks to everyone who's downloaded and used this tool (see the badge above)! It genuinely means a lot to see people finding it useful.
+Thanks to everyone who's used this tool! It genuinely means a lot to see people finding it useful.
 
 If the tool has helped you clean up your X history, consider:
 
@@ -79,7 +79,8 @@ Every bit of support helps keep this project going. Thanks again! 🐦
 4. Click **Initialise Search** to fetch your recent activity.  
 5. Optionally tap **7 / 14 / 30 / 90 days** to select everything older than that window (the last N days stay unselected; unknown dates stay unselected).  
 6. Review the list, adjust the selection if needed, then confirm delete/unlike — or start **Auto-clean** for older pages (Stop anytime).  
-7. Use **Load More** to paginate further — an active retention filter re-applies to newly loaded items.  
+7. Use **Load More** to paginate further — an active retention filter re-applies to newly loaded older items. Items you manually checked that are still inside the keep-last window stay selected (`included`).  
+
 
 ---
 
@@ -266,7 +267,7 @@ The content script is an IIFE that installs a single `window.__TRT__` instance. 
 
 <br>
 
-`resolveIdentity()` reads `twid` → uid, then prefers `window.__INITIAL_STATE__` for the screen name, with a DOM fallback on `AppTabBar_Profile_Link`. `start()` always re-resolves uid/handle/csrf (not only when bearer is missing). Mutations call `assertIdentity()` so a missing or switched `twid` aborts the run.
+`resolveIdentity()` reads `twid` → uid. The screen name comes from the profile DOM link (`AppTabBar_Profile_Link`); an optional read of `window.__INITIAL_STATE__` exists but is usually unavailable in the content-script isolated world, so the DOM path is what users see. `start()` always re-resolves uid/handle/csrf. Mutations call `assertIdentity()` so a missing or switched `twid` aborts the run.
 
 </details>
 
@@ -325,18 +326,7 @@ v1.6+ no longer treats bare `response.ok` as success. Manual delete and auto-cle
 
 <br>
 
-From the constructor, authentication state is built from the session:
-```javascript
-// Authentication state extracted from current session
-this.auth = {
-    bearer: null,
-    // Reuse CSRF token from cookies (required for POST requests)
-    csrf: document.cookie.match(/ct0=([^;]+)/)?.[1],
-    uid: identity.uid,
-    handle: identity.handle,
-    endpoints: {}
-};
-```
+Authentication reuses the signed-in X session: Bearer from discovery, `ct0` CSRF (refreshed before requests), `twid` → uid, and the handle from identity resolution. Nothing is persisted outside the open sidebar.
 
 </details>
 

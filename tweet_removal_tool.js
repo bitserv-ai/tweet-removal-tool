@@ -10,7 +10,8 @@
  * 3. Mutate only with explicit user confirmation / auto-clean start.
  * 4. Treat GraphQL acks as success — never bare HTTP status alone.
  * 5. Keep retention ("keep last N days") sticky until the user clears it.
- * 6. One mutation engine per tab; stop/close/mode change aborts before the next mutation.
+ * 6. One mutation engine per tab; Stop/Close abort before the next mutation.
+ *    Mode switches are locked while a run is active (Stop first).
  *
  * v1.6 critical patches (F1–F3): runToken/AbortController abort; no silent auto-clean
  * escalation; excluded Set for manual unchecks; 404 ≠ success; honest fallback provenance.
@@ -773,15 +774,15 @@
                 const m = String(twid).match(/(?:u%3D|u=)?(\d+)/);
                 uid = m?.[1] || null;
             }
+            // Prefer the profile DOM link. __INITIAL_STATE__ is usually invisible from the
+            // content-script isolated world; keep it only as a best-effort extra.
             let handle = 'Unknown';
             try {
-                if (window.__INITIAL_STATE__?.session?.user_id === uid) {
+                const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+                if (link) handle = link.getAttribute('href')?.replace(/^\//, '') || 'Unknown';
+                if (handle === 'Unknown' && window.__INITIAL_STATE__?.session?.user_id === uid) {
                     const entities = window.__INITIAL_STATE__.entities?.users?.entities;
                     if (entities?.[uid]?.screen_name) handle = entities[uid].screen_name;
-                }
-                if (handle === 'Unknown') {
-                    const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-                    if (link) handle = link.getAttribute('href')?.replace(/^\//, '') || 'Unknown';
                 }
             } catch (e) {
                 console.warn('TRT identity error', e);
