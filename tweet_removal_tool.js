@@ -10,8 +10,17 @@
  * 3. Mutate only with explicit user confirmation / auto-clean start.
  * 4. Treat GraphQL acks as success — never bare HTTP status alone.
  * 5. Keep retention ("keep last N days") sticky until the user clears it.
+ * 6. One mutation engine per tab; stop/close/mode change aborts before the next mutation.
+ *
+ * v1.6 critical patches (F1–F3): runToken/AbortController abort; no silent auto-clean
+ * escalation; excluded Set for manual unchecks; 404 ≠ success; honest fallback provenance.
  */
 (function () {
+    // Re-injection runs in the same isolated world, so window.__TRT__ is visible to us.
+    const existing = window.__TRT__;
+    if (existing && !existing.destroyed && document.getElementById('trt-sidebar')) return;
+    if (existing && typeof existing.destroy === 'function') existing.destroy();
+    // A sidebar we cannot reach (e.g. from an orphaned older script) may still own a loop.
     if (document.getElementById('trt-sidebar')) return;
 
     const VERSION = '1.6';
@@ -75,6 +84,7 @@
     };
 
     const REQUIRED_OPS = ['UserTweets', 'Likes', 'DeleteTweet', 'UnfavoriteTweet', 'DeleteRetweet'];
+    const ACTION_OPS = ['DeleteTweet', 'DeleteRetweet', 'UnfavoriteTweet'];
     const REPLY_OPS = ['UserRepliesTimeline', 'UserTweetsAndReplies'];
     const RETAIN_DAYS = [7, 14, 30, 90];
     const DEFAULT_RETAIN_HINT = 'Keeps the last N days. The selected period stays locked until auto-clean finishes processing everything older.';
@@ -129,6 +139,8 @@
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+    const isAbortError = (err) => err?.name === 'AbortError';
+
     const cookie = (name) => {
         const m = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
         return m ? decodeURIComponent(m[1]) : null;
@@ -150,9 +162,10 @@
         return `${time} · ${day}`;
     };
 
-    const makeEndpoint = (name, queryId) => ({
+    const makeEndpoint = (name, queryId, source) => ({
         queryId,
-        endpoint: `/i/api/graphql/${queryId}/${name}`
+        endpoint: `/i/api/graphql/${queryId}/${name}`,
+        source
     });
 
     /* ── GraphQL discovery ─────────────────────────────────────────────── */
@@ -163,9 +176,9 @@
             this.bearer = null;
         }
 
-        register(name, queryId) {
+        register(name, queryId, source = 'discovered') {
             if (!name || !queryId) return;
-            this.registry.set(name, makeEndpoint(name, queryId));
+            this.registry.set(name, makeEndpoint(name, queryId, source));
         }
 
         scan(text) {
@@ -187,12 +200,17 @@
         }
 
         applyFallbacks() {
+            const applied = [];
             for (const [name, queryId] of Object.entries(FALLBACK_OPS)) {
-                if (!this.registry.has(name)) this.register(name, queryId);
+                if (!this.registry.has(name)) {
+                    this.register(name, queryId, 'fallback');
+                    applied.push(name);
+                }
             }
+            return applied;
         }
 
-        async discover() {
+        async discover({ signal } = {}) {
             const scripts = [...document.querySelectorAll('script')];
             scripts.filter((s) => !s.src).forEach((s) => this.scan(s.textContent || ''));
 
@@ -205,16 +223,21 @@
                 });
 
             for (const url of external) {
-                if (this.ready()) break;
+                if (this.ready() || signal?.aborted) break;
                 try {
-                    this.scan(await (await fetch(url)).text());
+                    this.scan(await (await fetch(url, { signal })).text());
                 } catch (_) { /* ignore */ }
             }
 
-            this.applyFallbacks();
+            const tracked = [...new Set([...REQUIRED_OPS, ...REPLY_OPS, ...Object.keys(FALLBACK_OPS)])];
+            const live = tracked.filter((op) => this.registry.has(op));
+            const missingLive = tracked.filter((op) => !this.registry.has(op));
+            const fallback = this.applyFallbacks();
+            const missing = tracked.filter((op) => !this.registry.has(op));
             return {
                 bearer: this.bearer,
-                endpoints: Object.fromEntries(this.registry)
+                endpoints: Object.fromEntries(this.registry),
+                provenance: { live, fallback, missingLive, missing }
             };
         }
     }
@@ -478,6 +501,7 @@
                 mode: 'tweets',
                 vault: new Map(),
                 queue: new Set(),
+                excluded: new Set(),
                 deleted: new Set(),
                 skipped: new Set(),
                 cursor: null,
@@ -486,9 +510,51 @@
                 isFetching: false,
                 isActing: false,
                 isAutoRunning: false,
-                stopAuto: false,
                 activeFetchOp: null
             };
+            this.provenance = { live: [], fallback: [], missingLive: [], missing: [] };
+            this.runId = 0;
+            this.abortController = new AbortController();
+            this.destroyed = false;
+        }
+
+        currentToken() {
+            return { id: this.runId, signal: this.abortController.signal };
+        }
+
+        isRunCurrent(token) {
+            return !this.destroyed && !!token && token.id === this.runId && !token.signal.aborted;
+        }
+
+        /**
+         * Invalidates every in-flight fetch/mutation loop. Busy flags are released here
+         * because the aborted loops must not touch shared state once superseded.
+         */
+        abortRun() {
+            this.abortController.abort();
+            this.abortController = new AbortController();
+            this.runId += 1;
+            this.state.fetchSeq += 1;
+            this.state.isFetching = false;
+            this.state.isActing = false;
+            this.state.isAutoRunning = false;
+        }
+
+        async abortableSleep(ms, token) {
+            const step = 250;
+            for (let waited = 0; waited < ms; waited += step) {
+                if (!this.isRunCurrent(token)) return false;
+                await sleep(Math.min(step, ms - waited));
+            }
+            return this.isRunCurrent(token);
+        }
+
+        destroy() {
+            if (this.destroyed) return;
+            this.abortRun();
+            this.destroyed = true;
+            document.getElementById('trt-sidebar')?.remove();
+            if (window.__TRT__ === this) window.__TRT__ = null;
         }
 
         mode() {
@@ -537,29 +603,42 @@
         async start() {
             this.buildUI();
             this.log('Analysing Registry...', { busy: true });
-            const disc = await this.discovery.discover();
+            const disc = await this.discovery.discover({ signal: this.abortController.signal });
+            if (this.destroyed) return;
             this.auth.bearer = disc.bearer;
             this.auth.endpoints = disc.endpoints;
+            this.provenance = disc.provenance;
 
             const missing = REQUIRED_OPS.filter((op) => !this.auth.endpoints[op]);
             const hasReplies = REPLY_OPS.some((op) => this.auth.endpoints[op]);
-            if (this.auth.bearer && !missing.length && hasReplies) {
-                this.log('Security Verified');
-                this.$('trt-uid').value = this.auth.uid || 'Not Detected';
-                this.$('trt-handle').value = this.auth.handle !== 'Unknown' ? `@${this.auth.handle}` : 'Unknown (Using UID)';
-                this.syncModeUI();
-            } else {
+            if (!this.auth.bearer || missing.length || !hasReplies) {
                 const gaps = [...missing];
+                if (!this.auth.bearer) gaps.unshift('Bearer');
                 if (!hasReplies) gaps.push('UserRepliesTimeline|UserTweetsAndReplies');
                 this.log(`<span class="trt-error-text">Registry Error: Incomplete Discovery.${gaps.length ? ` Missing: ${gaps.join(', ')}` : ''}</span>`);
+                return;
             }
+
+            this.$('trt-uid').value = this.auth.uid || 'Not Detected';
+            this.$('trt-handle').value = this.auth.handle !== 'Unknown' ? `@${this.auth.handle}` : 'Unknown (Using UID)';
+            this.syncModeUI();
+
+            const { live, fallback } = this.provenance;
+            const fallbackActions = ACTION_OPS.filter((op) => fallback.includes(op));
+            if (!fallback.length) {
+                this.log(`Security Verified · Live ops: ${live.join(', ')}`);
+            } else {
+                const cls = fallbackActions.length ? 'trt-error-text' : '';
+                this.log(`<span class="${cls}">Partially verified · Live ops: ${live.join(', ') || 'none'}; Fallback ops (may be stale): ${fallback.join(', ')}</span>`);
+            }
+            console.info('TRT op provenance', this.provenance);
         }
 
         flushState({ keepMode = true, keepRetain = false } = {}) {
-            this.state.stopAuto = true;
-            this.state.isAutoRunning = false;
+            this.abortRun();
             this.state.vault.clear();
             this.state.queue.clear();
+            this.state.excluded.clear();
             this.state.deleted.clear();
             this.state.skipped.clear();
             this.state.cursor = null;
@@ -568,7 +647,6 @@
             if (!keepMode) this.state.mode = 'tweets';
             const list = this.$('trt-list-items');
             if (list) list.innerHTML = '';
-            this.state.stopAuto = false;
             this.syncAllUI();
         }
 
@@ -582,11 +660,7 @@
             this.$('trt-load-more').onclick = () => this.fetchItems({ reset: false });
             this.$('trt-delete-btn').onclick = () => this.executeAction();
             this.$('trt-auto-btn').onclick = () => this.toggleAutoClean();
-            this.$('trt-close-btn').onclick = () => {
-                this.state.stopAuto = true;
-                this.flushState({ keepMode: false });
-                panel.remove();
-            };
+            this.$('trt-close-btn').onclick = () => this.destroy();
             this.$('trt-select-all-btn').onclick = () => this.toggleSelectAll();
             this.$('trt-top-btn').onclick = () => {
                 document.querySelector('#trt-sidebar .trt-content')?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -600,8 +674,6 @@
         }
 
         beginSearch() {
-            this.state.fetchSeq += 1;
-            this.state.isFetching = false;
             this.flushState({ keepRetain: false });
             this.fetchItems({ reset: true });
         }
@@ -621,7 +693,8 @@
             if (cutoff == null) return 0;
             let n = 0;
             for (const item of this.state.vault.values()) {
-                if (!this.state.skipped.has(item.id) && this.isOlder(item, cutoff)) n += 1;
+                if (this.state.skipped.has(item.id) || this.state.excluded.has(item.id)) continue;
+                if (this.isOlder(item, cutoff)) n += 1;
             }
             return n;
         }
@@ -631,7 +704,7 @@
             this.state.queue.clear();
             if (cutoff == null) return;
             for (const item of this.state.vault.values()) {
-                if (this.state.skipped.has(item.id)) continue;
+                if (this.state.skipped.has(item.id) || this.state.excluded.has(item.id)) continue;
                 if (this.isOlder(item, cutoff)) this.state.queue.add(item.id);
             }
             this.applySelectionToUI();
@@ -674,15 +747,16 @@
 
         async prefetchUntilOlder() {
             if (this.state.retainDays == null || this.state.isAutoRunning || this.state.isFetching) return;
-            this.state.stopAuto = false;
+            const token = this.currentToken();
             let idle = 0;
             let pages = 0;
-            while (pages < MAX_PREFETCH_PAGES && this.state.cursor && !this.state.stopAuto) {
+            while (pages < MAX_PREFETCH_PAGES && this.state.cursor && this.isRunCurrent(token)) {
                 if (this.countOlder() > 0) break;
                 const beforeSize = this.state.vault.size;
                 const beforeCursor = this.state.cursor;
                 const result = await this.fetchItems({ reset: false });
                 pages += 1;
+                if (!this.isRunCurrent(token) || result?.abandoned) return;
                 if (!result?.ok) {
                     idle += 1;
                     if (idle >= MAX_IDLE_PAGES) break;
@@ -696,6 +770,7 @@
                 this.applyRetentionSelection();
                 this.updateCounters();
             }
+            if (!this.isRunCurrent(token)) return;
             this.log(this.state.queue.size > 0
                 ? `Ready: ${this.state.queue.size} older than ${this.state.retainDays}d selected`
                 : `No items older than ${this.state.retainDays}d in reachable timeline yet`);
@@ -704,14 +779,17 @@
 
         toggleAutoClean() {
             if (this.state.isAutoRunning) {
-                this.state.stopAuto = true;
-                this.log('Stopping auto-clean...', { busy: true });
+                const mode = this.mode();
+                this.abortRun();
+                if (this.state.retainDays != null) this.applyRetentionSelection();
+                this.syncAllUI();
+                this.log(`Auto-clean stopped · ${this.state.deleted.size} ${mode.actionPast.toLowerCase()} · keep-last ${this.state.retainDays}d still active`);
                 return;
             }
-            this.runAutoClean({ askConfirm: true });
+            this.runAutoClean();
         }
 
-        async runAutoClean({ askConfirm = true } = {}) {
+        async runAutoClean() {
             if (this.state.isAutoRunning || this.state.isActing) return;
             if (this.state.retainDays == null) {
                 return this.log('<span class="trt-error-text">Pick a keep-last period first (7/14/30/90)</span>');
@@ -719,32 +797,38 @@
 
             const mode = this.mode();
             const days = this.state.retainDays;
-            if (askConfirm) {
-                const ok = confirm(`Auto-clean: ${mode.actionVerb.toLowerCase()} everything older than the last ${days} days?\n\nKeeps loading pages until that period boundary is reached. You can stop anytime.`);
-                if (!ok) return;
-            }
+            const excludedNote = this.state.excluded.size
+                ? `\n${this.state.excluded.size} item(s) you unchecked will be kept.`
+                : '';
+            const ok = confirm(`Auto-clean ${mode.label}: permanently ${mode.actionVerb.toLowerCase()} EVERY ${mode.confirmNoun.replace(/s$/, '')} older than the last ${days} days.\n\nScope: all pages of your timeline (up to ${MAX_AUTO_PAGES} pages), not just the ${this.state.vault.size} currently loaded.${excludedNote}\n\nYou can stop anytime.`);
+            if (!ok) return;
 
+            const token = this.currentToken();
             this.state.isAutoRunning = true;
-            this.state.stopAuto = false;
             this.syncAllUI();
 
             let idle = 0;
             let pages = 0;
 
             try {
-                while (!this.state.stopAuto && pages < MAX_AUTO_PAGES) {
+                while (this.isRunCurrent(token) && pages < MAX_AUTO_PAGES) {
                     this.applyRetentionSelection();
                     this.updateCounters();
 
                     if (this.state.queue.size > 0) {
                         this.log(`Auto-clean: ${mode.actionVerb.toLowerCase()} ${this.state.queue.size} older than ${days}d...`, { busy: true });
-                        await this.processQueue();
+                        const batch = await this.processQueue(token);
+                        if (!this.isRunCurrent(token)) return;
+                        if (!batch.ok || batch.done + batch.failed === 0) {
+                            this.log('<span class="trt-error-text">Auto-clean stopped — no progress on current batch</span>');
+                            break;
+                        }
                         idle = 0;
                         continue;
                     }
 
                     if (!this.state.cursor) {
-                        this.log(`Auto-clean complete — timeline end (kept last ${days}d)`);
+                        this.log(`Auto-clean complete — timeline end (kept last ${days}d) · ${this.state.deleted.size} ${mode.actionPast.toLowerCase()}, ${this.state.skipped.size} failed`);
                         break;
                     }
 
@@ -753,7 +837,7 @@
                     this.log(`Auto-clean: loading older page… (${pages + 1})`, { busy: true });
                     const result = await this.fetchItems({ reset: false });
                     pages += 1;
-                    if (this.state.stopAuto) break;
+                    if (!this.isRunCurrent(token) || result?.abandoned) return;
 
                     if (!result?.ok) {
                         idle += 1;
@@ -761,14 +845,14 @@
                             this.log('<span class="trt-error-text">Auto-clean stopped — repeated fetch failures</span>');
                             break;
                         }
-                        await sleep(1500);
+                        if (!await this.abortableSleep(1500, token)) return;
                         continue;
                     }
 
                     if (this.state.vault.size > beforeSize || (this.state.cursor && this.state.cursor !== beforeCursor)) {
                         idle = 0;
                     } else if (!this.state.cursor) {
-                        this.log(`Auto-clean complete — timeline end (kept last ${days}d)`);
+                        this.log(`Auto-clean complete — timeline end (kept last ${days}d) · ${this.state.deleted.size} ${mode.actionPast.toLowerCase()}, ${this.state.skipped.size} failed`);
                         break;
                     } else {
                         idle += 1;
@@ -779,16 +863,16 @@
                     }
                 }
 
-                if (this.state.stopAuto) {
-                    this.log(`Auto-clean stopped · ${this.state.deleted.size} ${mode.actionPast.toLowerCase()} · keep-last ${days}d still active`);
-                } else if (pages >= MAX_AUTO_PAGES) {
+                if (this.isRunCurrent(token) && pages >= MAX_AUTO_PAGES) {
                     this.log(`Auto-clean paused at page cap (${MAX_AUTO_PAGES}) · ${this.state.deleted.size} done — run again to continue`);
                 }
             } finally {
-                this.state.isAutoRunning = false;
-                this.state.stopAuto = false;
-                if (this.state.retainDays != null) this.applyRetentionSelection();
-                this.syncAllUI();
+                // A superseded run must not touch flags/selection owned by whoever aborted it.
+                if (this.isRunCurrent(token)) {
+                    this.state.isAutoRunning = false;
+                    if (this.state.retainDays != null) this.applyRetentionSelection();
+                    this.syncAllUI();
+                }
             }
         }
 
@@ -797,9 +881,7 @@
                 this.syncModeUI();
                 return;
             }
-            this.state.stopAuto = true;
-            this.state.fetchSeq += 1;
-            this.state.isFetching = false;
+            this.abortRun();
             this.state.mode = modeKey;
             this.syncModeUI();
             if (this.$('trt-list-ui')?.style.display !== 'none') {
@@ -890,13 +972,18 @@
             return { tweet_id: id, dark_request: false };
         }
 
+        /**
+         * Success requires a 2xx, no GraphQL errors, and the op's ack key. A 404 is never
+         * success: it cannot distinguish "already gone" from a stale queryId.
+         */
         isActionSuccess(mode, status, payload) {
-            if (status === 404 && mode.actionOp === 'DeleteTweet') return true;
-            const data = payload?.data;
-            if (!data) return false;
+            if (status < 200 || status >= 300) return false;
+            if (!payload || typeof payload !== 'object') return false;
+            if (Array.isArray(payload.errors) && payload.errors.length) return false;
+            const data = payload.data;
+            if (!data || typeof data !== 'object') return false;
             if (mode.actionOp === 'UnfavoriteTweet') {
-                if (data.unfavorite_tweet === 'Done' || data.unfavorite_tweet === true) return true;
-                return payload?.errors?.[0]?.code === 144;
+                return data.unfavorite_tweet === 'Done' || data.unfavorite_tweet === true;
             }
             if (mode.actionOp === 'DeleteRetweet') return !!data.unretweet;
             if (mode.actionOp === 'DeleteTweet') return !!(data.delete_tweet || data.tweet_delete);
@@ -945,7 +1032,9 @@
                 return { ok: false, added: 0, abandoned: false };
             }
 
+            const token = this.currentToken();
             const requestId = ++this.state.fetchSeq;
+            const isStale = () => requestId !== this.state.fetchSeq || this.state.mode !== modeKey || !this.isRunCurrent(token);
             this.state.isFetching = true;
             this.syncAutoUI();
             if (!this.state.isAutoRunning) {
@@ -959,16 +1048,17 @@
 
             try {
                 for (const target of targets) {
-                    if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) {
+                    if (isStale()) {
                         return { ok: false, added: 0, abandoned: true };
                     }
                     const url = `https://x.com${target.endpoint}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
                     try {
                         const r = await fetch(url, {
                             headers: this.authHeaders({ json: true }),
-                            credentials: 'include'
+                            credentials: 'include',
+                            signal: token.signal
                         });
-                        if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) {
+                        if (isStale()) {
                             return { ok: false, added: 0, abandoned: true };
                         }
                         if (!r.ok) {
@@ -976,7 +1066,7 @@
                             continue;
                         }
                         const data = await r.json();
-                        if (requestId !== this.state.fetchSeq || this.state.mode !== modeKey) {
+                        if (isStale()) {
                             return { ok: false, added: 0, abandoned: true };
                         }
                         if (data?.errors?.length) {
@@ -1003,6 +1093,7 @@
                         succeeded = true;
                         break;
                     } catch (err) {
+                        if (isAbortError(err) || isStale()) return { ok: false, added: 0, abandoned: true };
                         lastError = err;
                         console.warn('TRT fetch failed', target.name, err);
                     }
@@ -1061,8 +1152,14 @@
                         return;
                     }
                     const id = e.target.dataset.tid;
-                    if (e.target.checked) this.state.queue.add(id);
-                    else this.state.queue.delete(id);
+                    if (e.target.checked) {
+                        // Clear exclusion so a later applyRetentionSelection may re-select if eligible.
+                        this.state.excluded.delete(id);
+                        this.state.queue.add(id);
+                    } else {
+                        this.state.excluded.add(id);
+                        this.state.queue.delete(id);
+                    }
                     if (this.state.retainDays != null) this.applySelectionToUI();
                     this.updateCounters();
                     this.syncRetainUI();
@@ -1100,9 +1197,17 @@
         toggleSelectAll() {
             if (this.state.isAutoRunning || this.state.isActing) return;
             if (this.state.retainDays != null) {
-                const older = this.countOlder();
-                if (this.state.queue.size === older && older > 0) this.state.queue.clear();
-                else this.applyRetentionSelection();
+                const cutoff = this.retentionCutoff();
+                const olderIds = [...this.state.vault.values()]
+                    .filter((item) => !this.state.skipped.has(item.id) && this.isOlder(item, cutoff))
+                    .map((item) => item.id);
+                const allSelected = olderIds.length > 0 && olderIds.every((id) => this.state.queue.has(id));
+                // Explicit select/deselect-all is a user choice, so it updates the exclusion set.
+                olderIds.forEach((id) => {
+                    if (allSelected) this.state.excluded.add(id);
+                    else this.state.excluded.delete(id);
+                });
+                this.applyRetentionSelection();
                 this.applySelectionToUI();
                 this.syncAllUI();
                 return;
@@ -1112,8 +1217,13 @@
             boxes.forEach((c) => {
                 c.checked = !allChecked;
                 const id = c.dataset.tid;
-                if (!allChecked) this.state.queue.add(id);
-                else this.state.queue.delete(id);
+                if (!allChecked) {
+                    this.state.excluded.delete(id);
+                    this.state.queue.add(id);
+                } else {
+                    this.state.excluded.add(id);
+                    this.state.queue.delete(id);
+                }
             });
             document.querySelectorAll('.trt-card').forEach((card) => card.classList.remove('trt-kept'));
             this.updateCounters();
@@ -1122,94 +1232,124 @@
         async executeAction() {
             if (this.state.isActing || this.state.isAutoRunning || !this.state.queue.size) return;
             const mode = this.mode();
-            if (!confirm(`Confirm: ${mode.actionVerb} ${this.state.queue.size} ${mode.confirmNoun} permanently?`)) return;
+            const count = this.state.queue.size;
+            if (!confirm(`Confirm: ${mode.actionVerb} ${count} ${mode.confirmNoun} permanently?\n\nOnly the ${count} currently selected item(s) will be processed. Auto-clean is not started.`)) return;
 
-            await this.processQueue();
-            if (this.state.retainDays != null && (this.state.cursor || this.countOlder() > 0)) {
-                this.log(`Batch done — continuing auto-clean for last ${this.state.retainDays}d…`, { busy: true });
-                await this.runAutoClean({ askConfirm: false });
-            } else {
-                this.log('Batch Complete');
-            }
+            const token = this.currentToken();
+            const result = await this.processQueue(token);
+            if (!this.isRunCurrent(token)) return;
+            this.log(result.ok
+                ? `Batch Complete · ${result.done} ${mode.actionPast.toLowerCase()}, ${result.failed} failed`
+                : 'Batch stopped');
         }
 
-        async processQueue() {
-            if (this.state.isActing || !this.state.queue.size) return;
+        /**
+         * Mutates only IDs still in queue. Honors run abort between awaits and on fetch.
+         * Returns { ok, done, failed } for auto-clean progress checks.
+         */
+        async processQueue(token = this.currentToken()) {
+            if (this.state.isActing || !this.state.queue.size) {
+                return { ok: false, done: 0, failed: 0 };
+            }
             const mode = this.mode();
             const target = this.auth.endpoints[mode.actionOp];
             if (!target) {
                 this.log(`<span class="trt-error-text">${mode.actionOp} Endpoint Missing</span>`);
-                return;
+                return { ok: false, done: 0, failed: 0 };
             }
 
             this.state.isActing = true;
             this.updateCounters();
 
-            for (const id of [...this.state.queue]) {
-                if (this.state.stopAuto) break;
-                const item = this.state.vault.get(id);
-                if (mode.actionOp === 'DeleteRetweet' && !(item?.sourceTweetId || id)) {
-                    this.state.skipped.add(id);
-                    this.state.queue.delete(id);
-                    continue;
-                }
+            let done = 0;
+            let failed = 0;
 
-                const variables = this.buildActionVariables(mode, id, item);
-                let completed = false;
-                let attempts = 0;
+            try {
+                for (const id of [...this.state.queue]) {
+                    if (!this.isRunCurrent(token)) break;
+                    if (!this.state.queue.has(id)) continue;
 
-                while (!completed && !this.state.stopAuto) {
-                    attempts += 1;
-                    this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`, { busy: true });
-                    try {
-                        const r = await fetch(`https://x.com${target.endpoint}`, {
-                            method: 'POST',
-                            headers: this.authHeaders({ json: true }),
-                            credentials: 'include',
-                            body: JSON.stringify({ variables, queryId: target.queryId })
-                        });
-                        let payload = null;
-                        try { payload = await r.json(); } catch (_) { payload = null; }
-
-                        if (this.isActionSuccess(mode, r.status, payload)) {
-                            this.state.deleted.add(id);
-                            this.state.vault.delete(id);
-                            this.state.queue.delete(id);
-                            this.state.skipped.delete(id);
-                            document.getElementById(`card-${id}`)?.remove();
-                            this.updateCounters();
-                            completed = true;
-                        } else if (r.status === 429) {
-                            this.log('<span class="trt-error-text">Rate limited — waiting 60s, then retrying...</span>');
-                            await sleep(RATE_LIMIT_WAIT_MS);
-                            if (attempts >= MAX_ACTION_ATTEMPTS) {
-                                this.state.skipped.add(id);
-                                this.state.queue.delete(id);
-                                completed = true;
-                            }
-                        } else {
-                            const detail = payload?.errors?.[0]?.message
-                                || (payload?.data ? JSON.stringify(payload.data) : `HTTP ${r.status}`);
-                            console.error('TRT action failed', id, detail, payload);
-                            this.log(`<span class="trt-error-text">${mode.actionVerb} failed: ${escapeHtml(detail)}</span>`);
-                            this.state.skipped.add(id);
-                            this.state.queue.delete(id);
-                            completed = true;
-                        }
-                    } catch (err) {
-                        console.error('TRT action error', err);
+                    const item = this.state.vault.get(id);
+                    if (mode.actionOp === 'DeleteRetweet' && !(item?.sourceTweetId || id)) {
                         this.state.skipped.add(id);
                         this.state.queue.delete(id);
-                        completed = true;
+                        failed += 1;
+                        continue;
                     }
-                }
-                await sleep(ACTION_DELAY_MS);
-            }
 
-            this.state.isActing = false;
-            this.updateCounters();
+                    const variables = this.buildActionVariables(mode, id, item);
+                    let completed = false;
+                    let attempts = 0;
+
+                    while (!completed && this.isRunCurrent(token) && this.state.queue.has(id)) {
+                        attempts += 1;
+                        this.log(`Executing ${mode.actionVerb.toLowerCase()}: ${id}...`, { busy: true });
+                        try {
+                            const r = await fetch(`https://x.com${target.endpoint}`, {
+                                method: 'POST',
+                                headers: this.authHeaders({ json: true }),
+                                credentials: 'include',
+                                body: JSON.stringify({ variables, queryId: target.queryId }),
+                                signal: token.signal
+                            });
+                            if (!this.isRunCurrent(token) || !this.state.queue.has(id)) break;
+
+                            let payload = null;
+                            try { payload = await r.json(); } catch (_) { payload = null; }
+                            if (!this.isRunCurrent(token) || !this.state.queue.has(id)) break;
+
+                            if (this.isActionSuccess(mode, r.status, payload)) {
+                                this.state.deleted.add(id);
+                                this.state.vault.delete(id);
+                                this.state.queue.delete(id);
+                                this.state.skipped.delete(id);
+                                document.getElementById(`card-${id}`)?.remove();
+                                this.updateCounters();
+                                done += 1;
+                                completed = true;
+                            } else if (r.status === 429) {
+                                this.log('<span class="trt-error-text">Rate limited — waiting 60s, then retrying...</span>');
+                                if (!await this.abortableSleep(RATE_LIMIT_WAIT_MS, token)) break;
+                                if (attempts >= MAX_ACTION_ATTEMPTS) {
+                                    this.state.skipped.add(id);
+                                    this.state.queue.delete(id);
+                                    failed += 1;
+                                    completed = true;
+                                }
+                            } else {
+                                const detail = payload?.errors?.[0]?.message
+                                    || (payload?.data ? JSON.stringify(payload.data) : `HTTP ${r.status}`);
+                                console.error('TRT action failed', id, detail, payload);
+                                this.log(`<span class="trt-error-text">${mode.actionVerb} failed: ${escapeHtml(detail)}</span>`);
+                                this.state.skipped.add(id);
+                                this.state.queue.delete(id);
+                                failed += 1;
+                                completed = true;
+                            }
+                        } catch (err) {
+                            if (isAbortError(err) || !this.isRunCurrent(token)) break;
+                            console.error('TRT action error', err);
+                            this.state.skipped.add(id);
+                            this.state.queue.delete(id);
+                            failed += 1;
+                            completed = true;
+                        }
+                    }
+                    if (!this.isRunCurrent(token)) break;
+                    if (!await this.abortableSleep(ACTION_DELAY_MS, token)) break;
+                }
+
+                return { ok: this.isRunCurrent(token), done, failed };
+            } finally {
+                if (this.isRunCurrent(token)) {
+                    this.state.isActing = false;
+                    this.updateCounters();
+                }
+            }
         }
     }
 
-    new TweetRemovalTool().start();
+    const app = new TweetRemovalTool();
+    window.__TRT__ = app;
+    app.start();
 })();
